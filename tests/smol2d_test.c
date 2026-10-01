@@ -175,7 +175,8 @@ static void test_blit(unsigned int bpp)
 	for (y = 0; y < H; y++) {
 		for (x = 0; x < W; x++) {
 			if (x >= W - 2 && y >= H - 2)
-				check(at(&dst, x, y) == pattern(bpp, x - (W - 2), y - (H - 2)));
+				check(at(&dst, x, y) ==
+				      pattern(bpp, x - (W - 2), y - (H - 2)));
 			else
 				check(at(&dst, x, y) == 0);
 		}

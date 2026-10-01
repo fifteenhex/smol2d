@@ -129,7 +129,8 @@ int smol2d_init(void **backend_cntx, enum smol2d_colourspace cs)
 	if (!be->window)
 		goto err_free;
 
-	if (textureinit(be, &be->backbuffer, NULL, (unsigned int)width, (unsigned int)height))
+	if (textureinit(be, &be->backbuffer, NULL, (unsigned int)width,
+			(unsigned int)height))
 		goto err_window;
 	be->backbuffer.builtin = true;
 
@@ -557,14 +558,17 @@ int smol2d_pipeline_run(void *backend_cntx, struct smol2d_pipeline *pipeline)
 		pixel = smol2d_colour_pixel(be->cs, &op->fill.colour);
 
 		if (ready->bpp == 1)
-			smol2d_c8_fill_masked(ready->pixels, ready->w, ready->h, ready->stride,
+			smol2d_c8_fill_masked(ready->pixels, ready->w, ready->h,
+					      ready->stride,
 					      op->fill.rect.x, op->fill.rect.y,
 					      op->fill.rect.w, op->fill.rect.h,
 					      (uint8_t)pixel, NULL);
 		else
-			smol2d_px_fill_masked(ready->pixels, ready->w, ready->h, ready->stride,
-					      ready->bpp, op->fill.rect.x, op->fill.rect.y,
-					      op->fill.rect.w, op->fill.rect.h, pixel, NULL);
+			smol2d_px_fill_masked(ready->pixels, ready->w, ready->h,
+					      ready->stride, ready->bpp,
+					      op->fill.rect.x, op->fill.rect.y,
+					      op->fill.rect.w, op->fill.rect.h,
+					      pixel, NULL);
 
 		if (be->show)
 			show_call(be->show, ready->surface, SHOW_FILL,

@@ -43,7 +43,9 @@ static void makeball(enum smol2d_colourspace cs, uint8_t *pixels, uint8_t r,
 		for (x = 0; x < BALL; x++) {
 			int dx = x - c, dy = y - c;
 			int d2 = dx * dx + dy * dy;
-			struct smol2d_colour colour = { .chunky = { .r = r, .g = g, .b = b } };
+			struct smol2d_colour colour = {
+				.chunky = { .r = r, .g = g, .b = b },
+			};
 			uint32_t pixel = 0;
 
 			if (d2 < (c - 1) * (c - 1)) {

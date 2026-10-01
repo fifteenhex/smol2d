@@ -243,7 +243,8 @@ static void traced(struct show *s, const SDL_Rect *r, enum show_kind kind, uint3
 	/* the pixel as the target shows it: through its palette, or as it is */
 	details = SDL_GetPixelFormatDetails(s->target->format);
 	if (!details) {
-		SDL_FillSurfaceRect(s->trace, r, SDL_MapSurfaceRGB(s->trace, 0xff, 0xff, 0xff));
+		SDL_FillSurfaceRect(s->trace, r,
+				    SDL_MapSurfaceRGB(s->trace, 0xff, 0xff, 0xff));
 		return;
 	}
 
