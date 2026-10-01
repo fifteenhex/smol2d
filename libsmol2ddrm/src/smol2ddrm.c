@@ -18,13 +18,35 @@
 
 #include <smol2d.h>
 
+#ifdef SMOL2D_HAVE_GE
+#include <drm/drm_fourcc.h>
+#include <libge.h>
+#endif
+
 #define NBUFFERS	2
 
+/*
+ * A surface. The backbuffer, a texture and a scan-out buffer are all one of
+ * these, so the paths that draw into them are the same paths.
+ *
+ * One the 2D engine can reach is a dumb buffer: mapped for the CPU, exported
+ * and registered with the engine, so either can work on it. A dumb buffer is
+ * write-combining memory, which the CPU writes to as fast as anything but
+ * reads back slowly, so a surface that the engine cannot reach is kept in
+ * plain memory instead and the CPU does whatever is asked of it there.
+ */
 struct drm_tex {
 	struct smol2d_tex tex;
 	uint8_t *pixels;
+	unsigned int stride;
 	int key;
 	bool builtin;
+	bool dumb;
+	struct smoldrm_dumbbuffer buffer;
+#ifdef SMOL2D_HAVE_GE
+	/* 0 when the engine cannot reach it */
+	struct libge_surface ge;
+#endif
 };
 
 struct drm_backend {
@@ -32,14 +54,15 @@ struct drm_backend {
 	uint32_t conn_id;
 	uint32_t crtc_id;
 	struct drm_mode_modeinfo mode;
-	struct smoldrm_dumbbuffer buffers[NBUFFERS];
+	enum smol2d_colourspace cs;
+	unsigned int bpp;
+	struct drm_tex scanout[NBUFFERS];
 	unsigned int back;
-	bool canflip;
-	uint32_t palette[256];
 	/*
 	 * 8 when the display scans indexed colour out itself and the palette is
 	 * the CRTC's CLUT, 16 when it cannot and present() has to put the frame
-	 * through lut16 on the way out.
+	 * through lut16 on the way out. The colourspace's own depth for true
+	 * colour.
 	 */
 	uint8_t scanoutbpp;
 	uint16_t lut16[256];
@@ -51,6 +74,16 @@ struct drm_backend {
 	uint64_t start;
 	uint64_t period;
 	uint64_t nextframe;
+#ifdef SMOL2D_HAVE_GE
+	struct ge_cntx ge;
+	bool hasge;
+	uint32_t fourcc;
+	unsigned int geminpixels;
+	unsigned int gefailures;
+	/* the present blit compiled once per scan-out buffer, 0 while it is not */
+	uint32_t presentjob[NBUFFERS];
+	bool presentjobrot180;
+#endif
 };
 
 static int findoutput(int card, struct drm_mode_card_res *res,
@@ -98,17 +131,656 @@ static uint64_t now_ns(void)
 	return (uint64_t)ts.tv_sec * NSPERSEC + (uint64_t)ts.tv_nsec;
 }
 
+/*
+ * The software paths. C8 goes through the C8 helpers it always has, so an
+ * indexed session is the same code it was before there was anything else.
+ */
+static void sw_fill(const struct drm_backend *be, struct drm_tex *dst,
+		    int x, int y, unsigned int w, unsigned int h,
+		    uint32_t pixel, const struct smol2d_mask *mask)
+{
+	if (be->bpp == 1)
+		smol2d_c8_fill_masked(dst->pixels, dst->tex.w, dst->tex.h,
+				      dst->stride, x, y, w, h, (uint8_t)pixel,
+				      mask);
+	else
+		smol2d_px_fill_masked(dst->pixels, dst->tex.w, dst->tex.h,
+				      dst->stride, be->bpp, x, y, w, h, pixel,
+				      mask);
+}
+
+static void sw_blit(const struct drm_backend *be, struct drm_tex *dst,
+		    const struct drm_tex *src, unsigned int x, unsigned int y,
+		    int key)
+{
+	if (be->bpp == 1)
+		smol2d_c8_blit(dst->pixels, dst->tex.w, dst->tex.h,
+			       src->pixels, src->tex.w, src->tex.h, x, y, key);
+	else
+		smol2d_px_blit(dst->pixels, dst->tex.w, dst->tex.h, dst->stride,
+			       src->pixels, src->tex.w, src->tex.h, src->stride,
+			       be->bpp, x, y, key);
+}
+
+/*
+ * The GE. Everything here compiles away without libge, and with it every
+ * entry point still asks ge_usable() first, so a session without the engine
+ * - no device, an indexed colourspace, a surface it cannot reach, an op it
+ * cannot do - is the software paths above and nothing else.
+ */
+#ifdef SMOL2D_HAVE_GE
+
+/*
+ * Fewer pixels than this and the trip to the engine costs more than the paint:
+ * a job is an ioctl that programs the engine and waits for it to finish, and
+ * the CPU fills a one pixel wide column or a glyph sized sprite in less time
+ * than that takes. SMOL2D_GE_MIN_PIXELS in the environment overrides it, so
+ * the line can be found on a real device without a rebuild.
+ */
+#define GE_MIN_PIXELS		4096
+
+/*
+ * Jobs that fail in a row before the engine is given up on for the session.
+ * One failure is replayed on the CPU and reported; an engine that fails every
+ * job - wedged, or a driver that turns out not to like something about these
+ * surfaces - would otherwise cost a timeout a job for ever.
+ */
+#define GE_MAX_FAILURES		8
+
+/*
+ * The engine's vertex registers are 12 bits, 4079 across and 4095 down, and
+ * its pitch registers 13 bits. A surface past those is one it cannot reach.
+ */
+#define GE_MAX_W		4080
+#define GE_MAX_H		4096
+#define GE_MAX_PITCH		8191
+
+static bool ge_register(struct drm_backend *be, struct drm_tex *t)
+{
+	uint32_t handle;
+
+	if (!be->hasge || !t->dumb)
+		return false;
+
+	if (t->tex.w > GE_MAX_W || t->tex.h > GE_MAX_H || t->stride > GE_MAX_PITCH)
+		return false;
+
+	if (libge_register_gem(&be->ge, be->card, t->buffer.dmcb.handle, &handle))
+		return false;
+
+	t->ge.handle = handle;
+	t->ge.width = t->tex.w;
+	t->ge.height = t->tex.h;
+	t->ge.pitch = t->stride;
+	t->ge.fourcc = be->fourcc;
+
+	return true;
+}
+
+static void ge_unregister(struct drm_backend *be, struct drm_tex *t)
+{
+	if (!t->ge.handle)
+		return;
+
+	/* closing the device dropped every handle with it */
+	if (be->ge.fd >= 0)
+		libge_unregister_buffer(&be->ge, t->ge.handle);
+	t->ge.handle = 0;
+}
+
+static inline bool ge_active(const struct drm_backend *be)
+{
+	return be->hasge;
+}
+
+static bool ge_reaches(const struct drm_backend *be, const struct drm_tex *src,
+		       const struct drm_tex *dst)
+{
+	return be->hasge && dst->ge.handle && (!src || src->ge.handle);
+}
+
+static void ge_freepresentjobs(struct drm_backend *be)
+{
+	unsigned int i;
+
+	for (i = 0; i < NBUFFERS; i++) {
+		if (be->presentjob[i])
+			libge_free_job(&be->ge, be->presentjob[i]);
+		be->presentjob[i] = 0;
+	}
+}
+
+static void ge_close(struct drm_backend *be)
+{
+	unsigned int i;
+
+	/* the device, not hasge: an engine given up on is still open */
+	if (be->ge.fd < 0)
+		return;
+
+	ge_freepresentjobs(be);
+	for (i = 0; i < NBUFFERS; i++)
+		ge_unregister(be, &be->scanout[i]);
+	ge_unregister(be, &be->backbuffer);
+	libge_close(&be->ge);
+	be->ge.fd = -1;
+	be->hasge = false;
+}
+
+/* Why the engine is not in use, or NULL when it is */
+static const char *ge_open(struct drm_backend *be)
+{
+	unsigned int i;
+
+	switch (be->cs) {
+	case SMOL2D_CS_RGB565:
+		be->fourcc = DRM_FORMAT_RGB565;
+		break;
+	case SMOL2D_CS_ARGB8888:
+		be->fourcc = DRM_FORMAT_ARGB8888;
+		break;
+	default:
+		/* the engine speaks RGB only; there is no C8 in it */
+		return "not a GE colourspace";
+	}
+
+	if (getenv("SMOL2D_NOGE"))
+		return "SMOL2D_NOGE is set";
+
+	if (libge_open(&be->ge))
+		return "no GE device";
+
+	/*
+	 * Surfaces are registered once and referred to by handle after that;
+	 * the original ABI maps and unmaps both buffers on every job, which
+	 * is most of the cost of a small one.
+	 */
+	if (!libge_has_buffer_registration(&be->ge)) {
+		libge_close(&be->ge);
+		be->ge.fd = -1;
+		return "GE driver has no buffer registration";
+	}
+
+	be->hasge = true;
+	be->geminpixels = GE_MIN_PIXELS;
+	if (getenv("SMOL2D_GE_MIN_PIXELS"))
+		be->geminpixels = (unsigned int)atoi(getenv("SMOL2D_GE_MIN_PIXELS"));
+
+	for (i = 0; i < NBUFFERS; i++) {
+		if (!ge_register(be, &be->scanout[i])) {
+			ge_close(be);
+			return "scan-out buffer is out of the GE's reach";
+		}
+	}
+
+	return NULL;
+}
+
+/*
+ * Whether a fill of w x h is worth the engine. A blit is not asked: its source
+ * is a dumb buffer, which the CPU would read a slow pixel at a time, so a blit
+ * the engine can reach always goes to it.
+ */
+static bool ge_usable(const struct drm_backend *be, const struct drm_tex *src,
+		      const struct drm_tex *dst, unsigned int w, unsigned int h)
+{
+	return ge_reaches(be, src, dst) && w * h >= be->geminpixels;
+}
+
+/*
+ * Ops are gathered up and handed over together: a job takes a list of them
+ * against one source and one destination, and the ioctl is the expensive
+ * part. A batch is flushed when it is full, when the surfaces change, before
+ * anything is drawn on the CPU - so what the CPU draws over lands on top, as
+ * it would have - and at the end of the call that gathered it.
+ */
+struct ge_batch {
+	struct mstar_ge_opdata ops[MSTAR_GE_MAX_JOBS];
+	unsigned int n;
+	const struct drm_tex *src;
+	struct drm_tex *dst;
+};
+
+/* What a batch would have drawn, drawn by the CPU instead */
+static void ge_replay(const struct drm_backend *be, const struct ge_batch *batch)
+{
+	unsigned int i;
+
+	for (i = 0; i < batch->n; i++) {
+		const struct mstar_ge_opdata *op = &batch->ops[i];
+
+		if (op->op == MSTAR_GE_OP_RECTFILL) {
+			const struct mstar_ge_color *c = &op->rectfill.start_color;
+			struct smol2d_colour colour = {
+				.chunky = { .r = (uint8_t)c->r, .g = (uint8_t)c->g,
+					    .b = (uint8_t)c->b },
+			};
+
+			sw_fill(be, batch->dst, (int)op->rectfill.x0,
+				(int)op->rectfill.y0,
+				op->rectfill.x1 - op->rectfill.x0 + 1,
+				op->rectfill.y1 - op->rectfill.y0 + 1,
+				smol2d_colour_pixel(be->cs, &colour), NULL);
+		} else if (op->op == MSTAR_GE_OP_BITBLT && batch->src) {
+			int key = -1;
+
+			if (op->bitblt.flags & MSTAR_GE_BLIT_SRC_COLORKEY)
+				key = (int)op->bitblt.colorkey;
+
+			sw_blit(be, batch->dst, batch->src, op->bitblt.dst_x0,
+				op->bitblt.dst_y0, key);
+		}
+	}
+}
+
+static void ge_flush(struct drm_backend *be, struct ge_batch *batch)
+{
+	int ret;
+
+	if (!batch->n)
+		return;
+
+	ret = libge_queue_surfaces(&be->ge, batch->ops, batch->n,
+				   batch->src ? &batch->src->ge : NULL,
+				   &batch->dst->ge, NULL);
+	if (ret) {
+		if (!be->gefailures)
+			printf("smol2d: GE job failed (%d), drawing it in software\n",
+			       ret);
+		ge_replay(be, batch);
+
+		if (++be->gefailures >= GE_MAX_FAILURES) {
+			printf("smol2d: GE failed %u jobs running, giving up on it\n",
+			       be->gefailures);
+			be->hasge = false;
+		}
+	} else {
+		be->gefailures = 0;
+	}
+
+	batch->n = 0;
+}
+
+static struct mstar_ge_opdata *ge_batch_add(struct drm_backend *be,
+					    struct ge_batch *batch,
+					    const struct drm_tex *src,
+					    struct drm_tex *dst)
+{
+	if (batch->n == MSTAR_GE_MAX_JOBS || batch->src != src || batch->dst != dst)
+		ge_flush(be, batch);
+
+	batch->src = src;
+	batch->dst = dst;
+
+	return &batch->ops[batch->n++];
+}
+
+/* A fill of a rectangle already clipped to the destination */
+static void ge_fill(struct drm_backend *be, struct ge_batch *batch,
+		    struct drm_tex *dst, unsigned int x, unsigned int y,
+		    unsigned int w, unsigned int h,
+		    const struct smol2d_colour *colour)
+{
+	struct mstar_ge_opdata *op = ge_batch_add(be, batch, NULL, dst);
+
+	/* corners are inclusive, and a true colour fill is opaque */
+	libge_filljob_fillrect(op, x, y, x + w - 1, y + h - 1, 0xff,
+			       colour->chunky.r, colour->chunky.g,
+			       colour->chunky.b);
+}
+
+/* A blit of the top left w x h of src, already clipped to the destination */
+static void ge_blit(struct drm_backend *be, struct ge_batch *batch,
+		    struct drm_tex *dst, const struct drm_tex *src,
+		    unsigned int x, unsigned int y, unsigned int w,
+		    unsigned int h)
+{
+	struct mstar_ge_opdata *op = ge_batch_add(be, batch, src, dst);
+
+	/*
+	 * A copy, not a blend: RGB565 has no alpha to blend with and an
+	 * ARGB8888 texture is carried across as it is. The colour key is a
+	 * raw source pixel to the engine as it is to us.
+	 */
+	if (src->key < 0)
+		libge_filljob_blit_copy(op, 0, 0, x, y, x + w - 1, y + h - 1,
+					MSTAR_GE_ROTATION_0);
+	else
+		libge_filljob_blit_colorkey(op, 0, 0, x, y, x + w - 1, y + h - 1,
+					    (uint32_t)src->key, true);
+}
+
+/*
+ * The frame onto a scan-out buffer, turned round if it is to be. The blit is
+ * the same every time for a given scan-out buffer, so where the driver can
+ * take a job once and fire it afterwards it is compiled on the first frame
+ * and fired from then on; otherwise it is queued each frame, which still
+ * beats the CPU reading the frame backwards a pixel at a time.
+ */
+static int ge_present(struct drm_backend *be, struct drm_tex *dst,
+		      unsigned int which)
+{
+	struct mstar_ge_opdata op = { 0 };
+	unsigned int rotation = be->rot180 ? MSTAR_GE_ROTATION_180 :
+					     MSTAR_GE_ROTATION_0;
+	int ret;
+
+	if (be->presentjobrot180 != be->rot180)
+		ge_freepresentjobs(be);
+	be->presentjobrot180 = be->rot180;
+
+	libge_filljob_blit_copy(&op, 0, 0, 0, 0, dst->tex.w - 1, dst->tex.h - 1,
+				rotation);
+
+	if (!be->presentjob[which] && libge_has_compiled_jobs(&be->ge)) {
+		if (libge_compile_surfaces(&be->ge, &op, 1, &be->backbuffer.ge,
+					   &dst->ge, &be->presentjob[which]))
+			be->presentjob[which] = 0;
+	}
+
+	if (be->presentjob[which]) {
+		ret = libge_fire_job(&be->ge, be->presentjob[which]);
+		if (!ret)
+			return 0;
+
+		/* whatever it was, the plain job is the next thing to try */
+		libge_free_job(&be->ge, be->presentjob[which]);
+		be->presentjob[which] = 0;
+	}
+
+	ret = libge_queue_surfaces(&be->ge, &op, 1, &be->backbuffer.ge,
+				   &dst->ge, NULL);
+	if (ret) {
+		if (!be->gefailures)
+			printf("smol2d: GE present failed (%d), presenting in software\n",
+			       ret);
+		if (++be->gefailures >= GE_MAX_FAILURES) {
+			printf("smol2d: GE failed %u jobs running, giving up on it\n",
+			       be->gefailures);
+			be->hasge = false;
+		}
+		return -1;
+	}
+
+	be->gefailures = 0;
+	return 0;
+}
+
+#else /* SMOL2D_HAVE_GE */
+
+struct ge_batch {
+	unsigned int n;
+};
+
+static inline const char *ge_open(struct drm_backend *be)
+{
+	(void)be;
+	return "built without libge";
+}
+
+static inline void ge_close(struct drm_backend *be)
+{
+	(void)be;
+}
+
+static inline bool ge_register(struct drm_backend *be, struct drm_tex *t)
+{
+	(void)be;
+	(void)t;
+	return false;
+}
+
+static inline void ge_unregister(struct drm_backend *be, struct drm_tex *t)
+{
+	(void)be;
+	(void)t;
+}
+
+static inline bool ge_active(const struct drm_backend *be)
+{
+	(void)be;
+	return false;
+}
+
+static inline bool ge_reaches(const struct drm_backend *be, const struct drm_tex *src,
+			      const struct drm_tex *dst)
+{
+	(void)be;
+	(void)src;
+	(void)dst;
+	return false;
+}
+
+static inline bool ge_usable(const struct drm_backend *be, const struct drm_tex *src,
+			     const struct drm_tex *dst, unsigned int w, unsigned int h)
+{
+	(void)be;
+	(void)src;
+	(void)dst;
+	(void)w;
+	(void)h;
+	return false;
+}
+
+static inline void ge_flush(struct drm_backend *be, struct ge_batch *batch)
+{
+	(void)be;
+	(void)batch;
+}
+
+static inline void ge_fill(struct drm_backend *be, struct ge_batch *batch,
+			   struct drm_tex *dst, unsigned int x, unsigned int y,
+			   unsigned int w, unsigned int h,
+			   const struct smol2d_colour *colour)
+{
+	(void)be;
+	(void)batch;
+	(void)dst;
+	(void)x;
+	(void)y;
+	(void)w;
+	(void)h;
+	(void)colour;
+}
+
+static inline void ge_blit(struct drm_backend *be, struct ge_batch *batch,
+			   struct drm_tex *dst, const struct drm_tex *src,
+			   unsigned int x, unsigned int y, unsigned int w,
+			   unsigned int h)
+{
+	(void)be;
+	(void)batch;
+	(void)dst;
+	(void)src;
+	(void)x;
+	(void)y;
+	(void)w;
+	(void)h;
+}
+
+static inline int ge_present(struct drm_backend *be, struct drm_tex *dst,
+			     unsigned int which)
+{
+	(void)be;
+	(void)dst;
+	(void)which;
+	return -1;
+}
+
+#endif /* SMOL2D_HAVE_GE */
+
+/*
+ * Surfaces. A dumb buffer when the engine is in use and can reach it, so the
+ * engine and the CPU can both work on it; plain memory otherwise, where the
+ * CPU reads as fast as it writes.
+ */
+static int tex_dumb(struct drm_backend *be, struct drm_tex *t)
+{
+	if (t->tex.w > 0xffff || t->tex.h > 0xffff)
+		return -1;
+
+	if (smoldrm_createdumbbuffer(be->card, (uint16_t)t->tex.w,
+				     (uint16_t)t->tex.h, (uint8_t)(be->bpp * 8),
+				     &t->buffer))
+		return -1;
+
+	if (smoldrm_mmapdumbbuffer(&t->buffer)) {
+		smoldrm_cleanupdumbbuffer(&t->buffer);
+		memset(&t->buffer, 0, sizeof(t->buffer));
+		return -1;
+	}
+
+	t->pixels = t->buffer.mapped;
+	t->stride = SMOLDRM_DUMBBUFFER_PITCH(&t->buffer);
+	t->dumb = true;
+
+	return 0;
+}
+
+static void tex_release(struct drm_backend *be, struct drm_tex *t)
+{
+	ge_unregister(be, t);
+
+	if (t->dumb) {
+		smoldrm_cleanupdumbbuffer(&t->buffer);
+		memset(&t->buffer, 0, sizeof(t->buffer));
+	} else {
+		free(t->pixels);
+	}
+
+	t->pixels = NULL;
+	t->dumb = false;
+}
+
+static int tex_init(struct drm_backend *be, struct drm_tex *t,
+		    unsigned int width, unsigned int height)
+{
+	memset(t, 0, sizeof(*t));
+	t->tex.w = width;
+	t->tex.h = height;
+	t->key = -1;
+
+	if (ge_active(be) && !tex_dumb(be, t)) {
+		if (ge_register(be, t))
+			return 0;
+
+		/*
+		 * The engine cannot reach it, so there is no point in it being
+		 * slow for the CPU to read as well.
+		 */
+		tex_release(be, t);
+	}
+
+	t->stride = width * be->bpp;
+	t->pixels = calloc(t->stride, height);
+	if (!t->pixels)
+		return -1;
+
+	return 0;
+}
+
+/*
+ * A scan-out buffer: a dumb buffer with a framebuffer on it. depth is what
+ * ADDFB makes of bpp, and for 32 bits it has to be 32 for ARGB8888 - the
+ * SigmaStar GOP has no XRGB8888, which is what depth 24 would ask for.
+ */
+static int scanout_init(struct drm_backend *be, struct drm_tex *t,
+			uint8_t bpp, uint32_t depth)
+{
+	struct drm_mode_fb_cmd fbcmd = { 0 };
+
+	memset(t, 0, sizeof(*t));
+	t->tex.w = be->mode.hdisplay;
+	t->tex.h = be->mode.vdisplay;
+	t->key = -1;
+	t->builtin = true;
+
+	if (smoldrm_createdumbbuffer(be->card, be->mode.hdisplay,
+				     be->mode.vdisplay, bpp, &t->buffer))
+		return -1;
+
+	fbcmd.width = t->buffer.dmcb.width;
+	fbcmd.height = t->buffer.dmcb.height;
+	fbcmd.pitch = t->buffer.dmcb.pitch;
+	fbcmd.bpp = bpp;
+	fbcmd.depth = depth;
+	fbcmd.handle = t->buffer.dmcb.handle;
+
+	if (ioctl(be->card, DRM_IOCTL_MODE_ADDFB, &fbcmd))
+		goto err;
+	t->buffer.fbid = fbcmd.fb_id;
+
+	if (smoldrm_mmapdumbbuffer(&t->buffer))
+		goto err;
+
+	t->pixels = t->buffer.mapped;
+	t->stride = SMOLDRM_DUMBBUFFER_PITCH(&t->buffer);
+	t->dumb = true;
+
+	return 0;
+
+err:
+	/*
+	 * The buffer itself was very likely created before ADDFB said no, so
+	 * put it back before anyone asks for another one.
+	 */
+	smoldrm_cleanupdumbbuffer(&t->buffer);
+	memset(&t->buffer, 0, sizeof(t->buffer));
+	return -1;
+}
+
+static int scanout_create(struct drm_backend *be)
+{
+	unsigned int i;
+
+	if (be->cs == SMOL2D_CS_C8) {
+		/*
+		 * An indexed scan-out buffer if the display can have one,
+		 * otherwise RGB565 and the palette applied by present(). C8 is
+		 * not universal: ADDFB fails with -EINVAL when no plane carries
+		 * the format, which is the case on the SigmaStar GOP, so the
+		 * failure is a fallback and not an error. Checked on the first
+		 * buffer and then kept to, so the two buffers can never end up
+		 * different formats.
+		 */
+		be->scanoutbpp = 8;
+		if (scanout_init(be, &be->scanout[0], 8, 8)) {
+			if (scanout_init(be, &be->scanout[0], 16, 16))
+				return -1;
+
+			be->scanoutbpp = 16;
+		}
+	} else {
+		be->scanoutbpp = (uint8_t)(be->bpp * 8);
+		if (scanout_init(be, &be->scanout[0], be->scanoutbpp, be->scanoutbpp))
+			return -1;
+	}
+
+	for (i = 1; i < NBUFFERS; i++) {
+		if (scanout_init(be, &be->scanout[i], be->scanoutbpp, be->scanoutbpp))
+			goto err;
+	}
+
+	return 0;
+
+err:
+	while (i--)
+		tex_release(be, &be->scanout[i]);
+	return -1;
+}
+
 int smol2d_init(void **backend_cntx, enum smol2d_colourspace cs)
 {
 	struct drm_mode_card_res __smoldrm_cleanup_resources res = { 0 };
 	struct drm_backend *be;
+	const char *noge;
 	unsigned int i;
 	int card;
 
 	if (!backend_cntx)
 		return -1;
 
-	if (cs != SMOL2D_CS_C8)
+	if (!smol2d_cs_bpp(cs))
 		return -1;
 
 	card = smoldrm_open(getenv("SMOL2D_DRM_CARD"));
@@ -120,7 +792,12 @@ int smol2d_init(void **backend_cntx, enum smol2d_colourspace cs)
 		goto err_close;
 
 	be->card = card;
+	be->cs = cs;
+	be->bpp = smol2d_cs_bpp(cs);
 	be->start = now_ns();
+#ifdef SMOL2D_HAVE_GE
+	be->ge.fd = -1;
+#endif
 
 	if (smoldrm_getresources(card, &res))
 		goto err_free;
@@ -128,34 +805,8 @@ int smol2d_init(void **backend_cntx, enum smol2d_colourspace cs)
 	if (findoutput(card, &res, &be->conn_id, &be->crtc_id, &be->mode))
 		goto err_free;
 
-	/*
-	 * An indexed scan-out buffer if the display can have one, otherwise
-	 * RGB565 and the palette applied by present(). C8 is not universal:
-	 * ADDFB fails with -EINVAL when no plane carries the format, which is
-	 * the case on the SigmaStar GOP, so the failure is a fallback and not
-	 * an error. Checked on the first buffer and then kept to, so the two
-	 * buffers can never end up different formats.
-	 */
-	be->scanoutbpp = 8;
-	if (smoldrm_dumbbuffer_c8(card, &be->mode, &be->buffers[0])) {
-		/*
-		 * The buffer itself was very likely created before ADDFB said no,
-		 * so put it back before asking for another one.
-		 */
-		smoldrm_cleanupdumbbuffer(&be->buffers[0]);
-		memset(&be->buffers[0], 0, sizeof(be->buffers[0]));
-
-		if (smoldrm_dumbbuffer_bpp(card, &be->mode, 16, &be->buffers[0]))
-			goto err_free;
-
-		be->scanoutbpp = 16;
-	}
-
-	for (i = 1; i < NBUFFERS; i++) {
-		if (smoldrm_dumbbuffer_bpp(card, &be->mode, be->scanoutbpp,
-					   &be->buffers[i]))
-			goto err_buffers;
-	}
+	if (scanout_create(be))
+		goto err_free;
 
 	/*
 	 * Which way round the frame goes out. The environment is the way to
@@ -165,25 +816,46 @@ int smol2d_init(void **backend_cntx, enum smol2d_colourspace cs)
 	if (getenv("SMOL2D_ROTATE"))
 		be->rot180 = atoi(getenv("SMOL2D_ROTATE")) == 180;
 
-	if (smoldrm_attachdumbbuffertocrtc(&be->buffers[0], be->conn_id, be->crtc_id, &be->mode))
-		goto err_buffers;
+	if (smoldrm_attachdumbbuffertocrtc(&be->scanout[0].buffer, be->conn_id,
+					   be->crtc_id, &be->mode))
+		goto err_scanout;
 
 	be->back = 1;
 
-	be->backbuffer.tex.w = be->mode.hdisplay;
-	be->backbuffer.tex.h = be->mode.vdisplay;
-	be->backbuffer.key = -1;
+	/*
+	 * The engine, if there is one for this session, has to be open before
+	 * the backbuffer exists so the backbuffer can be made somewhere it can
+	 * reach. If it cannot reach the backbuffer there is nothing for it to
+	 * do - every fill, blit and present ends up there - so that is the
+	 * software path too, and the backbuffer goes back to plain memory.
+	 */
+	noge = ge_open(be);
+	if (tex_init(be, &be->backbuffer, be->mode.hdisplay, be->mode.vdisplay))
+		goto err_ge;
+#ifdef SMOL2D_HAVE_GE
+	if (be->hasge && !be->backbuffer.ge.handle) {
+		tex_release(be, &be->backbuffer);
+		ge_close(be);
+		noge = "backbuffer is out of the GE's reach";
+		if (tex_init(be, &be->backbuffer, be->mode.hdisplay, be->mode.vdisplay))
+			goto err_scanout;
+	}
+#endif
 	be->backbuffer.builtin = true;
-	be->backbuffer.pixels = calloc((size_t)be->backbuffer.tex.w, be->backbuffer.tex.h);
-	if (!be->backbuffer.pixels)
-		goto err_buffers;
+
+	if (noge)
+		printf("smol2d: drawing in software (%s)\n", noge);
+	else
+		printf("smol2d: drawing with the GE\n");
 
 	*backend_cntx = be;
 	return 0;
 
-err_buffers:
-	while (i--)
-		smoldrm_cleanupdumbbuffer(&be->buffers[i]);
+err_ge:
+	ge_close(be);
+err_scanout:
+	for (i = 0; i < NBUFFERS; i++)
+		tex_release(be, &be->scanout[i]);
 err_free:
 	free(be);
 err_close:
@@ -199,6 +871,10 @@ int smol2d_setpalette(void *backend_cntx, const struct smol2d_palette *palette)
 
 	if (!be || !palette)
 		return -1;
+
+	/* nothing in a true colour frame is looked up */
+	if (be->cs != SMOL2D_CS_C8)
+		return 0;
 
 	for (i = 0; i < SMOLDRM_CLUT_SIZE; i++) {
 		const struct smol2d_colour_chunky *c = &palette->colours[i];
@@ -252,24 +928,20 @@ struct smol2d_tex *smol2d_getbackbuffer(void *backend_cntx)
 int smol2d_tex_create(void *backend_cntx, struct smol2d_tex **tex,
 		      unsigned int width, unsigned int height)
 {
+	struct drm_backend *be = backend_cntx;
 	struct drm_tex *drmtex;
 
-	if (!backend_cntx || !tex || !width || !height)
+	if (!be || !tex || !width || !height)
 		return -1;
 
 	drmtex = calloc(1, sizeof(*drmtex));
 	if (!drmtex)
 		return -1;
 
-	drmtex->pixels = calloc((size_t)width, height);
-	if (!drmtex->pixels) {
+	if (tex_init(be, drmtex, width, height)) {
 		free(drmtex);
 		return -1;
 	}
-
-	drmtex->tex.w = width;
-	drmtex->tex.h = height;
-	drmtex->key = -1;
 
 	*tex = &drmtex->tex;
 	return 0;
@@ -277,27 +949,27 @@ int smol2d_tex_create(void *backend_cntx, struct smol2d_tex **tex,
 
 void smol2d_tex_destroy(void *backend_cntx, struct smol2d_tex *tex)
 {
+	struct drm_backend *be = backend_cntx;
 	struct drm_tex *drmtex = (struct drm_tex *)tex;
 
-	(void)backend_cntx;
-
-	if (!drmtex || drmtex->builtin)
+	if (!be || !drmtex || drmtex->builtin)
 		return;
 
-	free(drmtex->pixels);
+	tex_release(be, drmtex);
 	free(drmtex);
 }
 
 int smol2d_tex_load(void *backend_cntx, struct smol2d_tex *tex, const uint8_t *pixels)
 {
+	struct drm_backend *be = backend_cntx;
 	struct drm_tex *drmtex = (struct drm_tex *)tex;
 
-	(void)backend_cntx;
-
-	if (!drmtex || !pixels)
+	if (!be || !drmtex || !pixels)
 		return -1;
 
-	memcpy(drmtex->pixels, pixels, (size_t)drmtex->tex.w * drmtex->tex.h);
+	smol2d_px_copy(drmtex->pixels, drmtex->stride, pixels,
+		       drmtex->tex.w * be->bpp, drmtex->tex.w, drmtex->tex.h,
+		       be->bpp);
 
 	return 0;
 }
@@ -373,38 +1045,57 @@ int smol2d_tex_clear(void *backend_cntx, struct smol2d_tex *tex, const struct sm
 {
 	struct drm_backend *be = backend_cntx;
 	struct drm_tex *drmtex = (struct drm_tex *)tex;
+	struct ge_batch batch = { .n = 0 };
+	uint32_t pixel;
+	int x = 0, y = 0;
+	unsigned int w, h;
 
 	if (!be || !drmtex || !colour)
 		return -1;
 
-	if (!be->hasclip && !be->mask) {
-		memset(drmtex->pixels, colour->indexed.index,
-		       (size_t)drmtex->tex.w * drmtex->tex.h);
+	pixel = smol2d_colour_pixel(be->cs, colour);
+	w = drmtex->tex.w;
+	h = drmtex->tex.h;
+
+	/* the whole of a byte a pixel surface is one memset */
+	if (!be->hasclip && !be->mask && be->bpp == 1 &&
+	    drmtex->stride == drmtex->tex.w) {
+		memset(drmtex->pixels, (int)pixel, (size_t)w * h);
 		return 0;
 	}
 
-	if (!be->hasclip) {
-		smol2d_c8_fill_masked(drmtex->pixels, drmtex->tex.w, drmtex->tex.h,
-				      drmtex->tex.w, 0, 0, drmtex->tex.w, drmtex->tex.h,
-				      colour->indexed.index, be->mask);
+	if (be->hasclip) {
+		x = be->clip.x;
+		y = be->clip.y;
+		w = be->clip.w;
+		h = be->clip.h;
+		if (!smol2d_rect_clip(&x, &y, &w, &h, drmtex->tex.w, drmtex->tex.h))
+			return 0;
+	}
+
+	/* the engine has no mask; a masked clear is the CPU's */
+	if (!be->mask && ge_usable(be, NULL, drmtex, w, h)) {
+		ge_fill(be, &batch, drmtex, (unsigned int)x, (unsigned int)y, w, h,
+			colour);
+		ge_flush(be, &batch);
 		return 0;
 	}
 
-	smol2d_c8_fill_masked(drmtex->pixels, drmtex->tex.w, drmtex->tex.h,
-			      drmtex->tex.w, be->clip.x, be->clip.y,
-			      be->clip.w, be->clip.h,
-			      colour->indexed.index, be->mask);
+	sw_fill(be, drmtex, x, y, w, h, pixel, be->mask);
 
 	return 0;
 }
 
 int smol2d_tex_setkey(void *backend_cntx, struct smol2d_tex *tex, int key)
 {
+	struct drm_backend *be = backend_cntx;
 	struct drm_tex *drmtex = (struct drm_tex *)tex;
 
-	(void)backend_cntx;
+	if (!be || !drmtex)
+		return -1;
 
-	if (!drmtex || key > 255)
+	/* a key is a pixel, and a pixel has only so many bits */
+	if (key >= 0 && be->bpp < 4 && (unsigned int)key >> (be->bpp * 8))
 		return -1;
 
 	drmtex->key = key < 0 ? -1 : key;
@@ -414,24 +1105,42 @@ int smol2d_tex_setkey(void *backend_cntx, struct smol2d_tex *tex, int key)
 
 int smol2d_tex_renderto(void *backend_cntx, struct smol2d_tex *tex, struct smol2d_drawlist *drawlist)
 {
+	struct drm_backend *be = backend_cntx;
 	struct drm_tex *drmtex = (struct drm_tex *)tex;
+	struct ge_batch batch = { .n = 0 };
 	unsigned int i;
 
-	if (!backend_cntx || !drmtex || !drawlist)
+	if (!be || !drmtex || !drawlist)
 		return -1;
 
 	for (i = 0; i < drawlist->nsprites; i++) {
 		const struct smol2d_sprite *sprite = drawlist->sprites[i];
 		const struct drm_tex *from;
+		unsigned int w, h;
 
 		if (!sprite || !sprite->tex)
 			continue;
 
 		from = (const struct drm_tex *)sprite->tex;
-		smol2d_c8_blit(drmtex->pixels, drmtex->tex.w, drmtex->tex.h,
-			       from->pixels, from->tex.w, from->tex.h,
-			       sprite->x, sprite->y, from->key);
+
+		if (sprite->x >= drmtex->tex.w || sprite->y >= drmtex->tex.h)
+			continue;
+
+		w = from->tex.w < drmtex->tex.w - sprite->x ? from->tex.w :
+							      drmtex->tex.w - sprite->x;
+		h = from->tex.h < drmtex->tex.h - sprite->y ? from->tex.h :
+							      drmtex->tex.h - sprite->y;
+
+		if (ge_reaches(be, from, drmtex)) {
+			ge_blit(be, &batch, drmtex, from, sprite->x, sprite->y, w, h);
+			continue;
+		}
+
+		ge_flush(be, &batch);
+		sw_blit(be, drmtex, from, sprite->x, sprite->y, from->key);
 	}
+
+	ge_flush(be, &batch);
 
 	return 0;
 }
@@ -492,13 +1201,12 @@ static void pace(struct drm_backend *be)
 
 /*
  * A made ready pipeline. The op list is copied in and what the backend can
- * settle in advance is settled here: where each target's pixels are and how
- * big it is. Running it does none of that again, so a frame costs the dynamic
- * fields the caller wrote and the paint itself.
+ * settle in advance is settled here: which surface each op draws into. Running
+ * it does none of that again, so a frame costs the dynamic fields the caller
+ * wrote and the paint itself.
  */
 struct pipeline_op {
-	uint8_t *pixels;
-	unsigned int w, h;
+	struct drm_tex *dst;
 };
 
 struct smol2d_pipeline {
@@ -532,16 +1240,14 @@ int smol2d_pipeline_create(void *backend_cntx, const struct smol2d_op *ops,
 	p->nops = nops;
 
 	for (i = 0; i < nops; i++) {
-		const struct drm_tex *dst = (const struct drm_tex *)ops[i].dst;
+		struct drm_tex *dst = (struct drm_tex *)ops[i].dst;
 
 		if (ops[i].type != SMOL2D_OP_FILL || !dst) {
 			smol2d_pipeline_destroy(backend_cntx, p);
 			return -1;
 		}
 
-		p->ready[i].pixels = dst->pixels;
-		p->ready[i].w = dst->tex.w;
-		p->ready[i].h = dst->tex.h;
+		p->ready[i].dst = dst;
 	}
 
 	*pipeline = p;
@@ -558,23 +1264,37 @@ struct smol2d_op *smol2d_pipeline_params(struct smol2d_pipeline *pipeline, unsig
 
 int smol2d_pipeline_run(void *backend_cntx, struct smol2d_pipeline *pipeline)
 {
+	struct drm_backend *be = backend_cntx;
+	struct ge_batch batch = { .n = 0 };
 	unsigned int i;
 
-	if (!backend_cntx || !pipeline)
+	if (!be || !pipeline)
 		return -1;
 
 	for (i = 0; i < pipeline->nops; i++) {
 		const struct smol2d_op *op = &pipeline->ops[i];
-		const struct pipeline_op *ready = &pipeline->ready[i];
+		struct drm_tex *dst = pipeline->ready[i].dst;
+		int x = op->fill.rect.x, y = op->fill.rect.y;
+		unsigned int w = op->fill.rect.w, h = op->fill.rect.h;
 
-		if (!op->fill.rect.w || !op->fill.rect.h)
+		if (!w || !h)
 			continue;
 
-		smol2d_c8_fill(ready->pixels, ready->w, ready->h,
-			       op->fill.rect.x, op->fill.rect.y,
-			       op->fill.rect.w, op->fill.rect.h,
-			       op->fill.colour.indexed.index);
+		if (!smol2d_rect_clip(&x, &y, &w, &h, dst->tex.w, dst->tex.h))
+			continue;
+
+		if (ge_usable(be, NULL, dst, w, h)) {
+			ge_fill(be, &batch, dst, (unsigned int)x, (unsigned int)y,
+				w, h, &op->fill.colour);
+			continue;
+		}
+
+		ge_flush(be, &batch);
+		sw_fill(be, dst, x, y, w, h,
+			smol2d_colour_pixel(be->cs, &op->fill.colour), NULL);
 	}
+
+	ge_flush(be, &batch);
 
 	return 0;
 }
@@ -594,30 +1314,43 @@ void smol2d_pipeline_destroy(void *backend_cntx, struct smol2d_pipeline *pipelin
 int smol2d_present(void *backend_cntx)
 {
 	struct drm_backend *be = backend_cntx;
-	struct smoldrm_dumbbuffer *buffer;
+	struct drm_tex *out;
+	const struct drm_tex *frame;
 
 	if (!be)
 		return -1;
 
-	buffer = &be->buffers[be->back];
+	out = &be->scanout[be->back];
+	frame = &be->backbuffer;
 
-	if (be->scanoutbpp == 8 && !be->rot180)
-		smol2d_c8_copy(buffer->mapped, SMOLDRM_DUMBBUFFER_PITCH(buffer),
-			       be->backbuffer.pixels, be->backbuffer.tex.w,
-			       be->backbuffer.tex.h);
-	else if (be->scanoutbpp == 8)
-		smol2d_c8_copy_rot180(buffer->mapped, SMOLDRM_DUMBBUFFER_PITCH(buffer),
-				      be->backbuffer.pixels, be->backbuffer.tex.w,
-				      be->backbuffer.tex.h);
-	else
-		smol2d_c8_copy_lut16(buffer->mapped, SMOLDRM_DUMBBUFFER_PITCH(buffer),
-				     be->backbuffer.pixels, be->backbuffer.tex.w,
-				     be->backbuffer.tex.h, be->lut16, be->rot180);
+	if (be->cs == SMOL2D_CS_C8) {
+		if (be->scanoutbpp == 8 && !be->rot180)
+			smol2d_c8_copy(out->pixels, out->stride, frame->pixels,
+				       frame->tex.w, frame->tex.h);
+		else if (be->scanoutbpp == 8)
+			smol2d_c8_copy_rot180(out->pixels, out->stride,
+					      frame->pixels, frame->tex.w,
+					      frame->tex.h);
+		else
+			smol2d_c8_copy_lut16(out->pixels, out->stride,
+					     frame->pixels, frame->tex.w,
+					     frame->tex.h, be->lut16, be->rot180);
+	} else if (!ge_reaches(be, frame, out) || ge_present(be, out, be->back)) {
+		if (be->rot180)
+			smol2d_px_copy_rot180(out->pixels, out->stride,
+					      frame->pixels, frame->stride,
+					      frame->tex.w, frame->tex.h, be->bpp);
+		else
+			smol2d_px_copy(out->pixels, out->stride, frame->pixels,
+				       frame->stride, frame->tex.w, frame->tex.h,
+				       be->bpp);
+	}
 
 	smoldrm_waitforvblank(be->card);
 
-	if (smoldrm_pageflip(be->card, be->crtc_id, buffer->fbid)) {
-		if (smoldrm_attachdumbbuffertocrtc(buffer, be->conn_id, be->crtc_id, &be->mode))
+	if (smoldrm_pageflip(be->card, be->crtc_id, out->buffer.fbid)) {
+		if (smoldrm_attachdumbbuffertocrtc(&out->buffer, be->conn_id,
+						   be->crtc_id, &be->mode))
 			return -1;
 	}
 
@@ -635,10 +1368,10 @@ void smol2d_close(void *backend_cntx)
 	if (!be)
 		return;
 
+	ge_close(be);
+	tex_release(be, &be->backbuffer);
 	for (i = 0; i < NBUFFERS; i++)
-		smoldrm_cleanupdumbbuffer(&be->buffers[i]);
-
-	free(be->backbuffer.pixels);
+		tex_release(be, &be->scanout[i]);
 	smoldrm_close(be->card);
 	free(be);
 }
