@@ -144,6 +144,19 @@ int smol2d_setpalette(void *backend_cntx, const struct smol2d_palette *palette)
 	return 0;
 }
 
+/*
+ * The window is the right way up, and an app developed against this backend
+ * wants to see what it drew rather than a compensation for a panel that is not
+ * here. Asking for the turn is not an error, it just does not happen.
+ */
+int smol2d_setrotation(void *backend_cntx, unsigned int degrees)
+{
+	if (!backend_cntx)
+		return -1;
+
+	return (degrees == 0 || degrees == 180) ? 0 : -1;
+}
+
 struct smol2d_tex *smol2d_getbackbuffer(void *backend_cntx)
 {
 	struct sdl_backend *be = backend_cntx;

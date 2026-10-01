@@ -36,6 +36,14 @@ struct drm_backend {
 	unsigned int back;
 	bool canflip;
 	uint32_t palette[256];
+	/*
+	 * 8 when the display scans indexed colour out itself and the palette is
+	 * the CRTC's CLUT, 16 when it cannot and present() has to put the frame
+	 * through lut16 on the way out.
+	 */
+	uint8_t scanoutbpp;
+	uint16_t lut16[256];
+	bool rot180;
 	struct drm_tex backbuffer;
 	struct smol2d_rect clip;
 	bool hasclip;
@@ -120,10 +128,42 @@ int smol2d_init(void **backend_cntx, enum smol2d_colourspace cs)
 	if (findoutput(card, &res, &be->conn_id, &be->crtc_id, &be->mode))
 		goto err_free;
 
-	for (i = 0; i < NBUFFERS; i++) {
-		if (smoldrm_dumbbuffer_c8(card, &be->mode, &be->buffers[i]))
+	/*
+	 * An indexed scan-out buffer if the display can have one, otherwise
+	 * RGB565 and the palette applied by present(). C8 is not universal:
+	 * ADDFB fails with -EINVAL when no plane carries the format, which is
+	 * the case on the SigmaStar GOP, so the failure is a fallback and not
+	 * an error. Checked on the first buffer and then kept to, so the two
+	 * buffers can never end up different formats.
+	 */
+	be->scanoutbpp = 8;
+	if (smoldrm_dumbbuffer_c8(card, &be->mode, &be->buffers[0])) {
+		/*
+		 * The buffer itself was very likely created before ADDFB said no,
+		 * so put it back before asking for another one.
+		 */
+		smoldrm_cleanupdumbbuffer(&be->buffers[0]);
+		memset(&be->buffers[0], 0, sizeof(be->buffers[0]));
+
+		if (smoldrm_dumbbuffer_bpp(card, &be->mode, 16, &be->buffers[0]))
+			goto err_free;
+
+		be->scanoutbpp = 16;
+	}
+
+	for (i = 1; i < NBUFFERS; i++) {
+		if (smoldrm_dumbbuffer_bpp(card, &be->mode, be->scanoutbpp,
+					   &be->buffers[i]))
 			goto err_buffers;
 	}
+
+	/*
+	 * Which way round the frame goes out. The environment is the way to
+	 * answer that for a device whose panel is upside down without every app
+	 * having to know, and smol2d_setrotation() overrides it.
+	 */
+	if (getenv("SMOL2D_ROTATE"))
+		be->rot180 = atoi(getenv("SMOL2D_ROTATE")) == 180;
 
 	if (smoldrm_attachdumbbuffertocrtc(&be->buffers[0], be->conn_id, be->crtc_id, &be->mode))
 		goto err_buffers;
@@ -164,9 +204,39 @@ int smol2d_setpalette(void *backend_cntx, const struct smol2d_palette *palette)
 		const struct smol2d_colour_chunky *c = &palette->colours[i];
 
 		smoldrm_clut_setentry(&clut, (uint8_t)i, c->r, c->g, c->b);
+		be->lut16[i] = smol2d_rgb565(c->r, c->g, c->b);
 	}
 
+	/*
+	 * With a 16bpp scan-out buffer the palette is ours to apply in present()
+	 * and the CRTC's CLUT is a gamma ramp over finished colours - loading the
+	 * palette into it would mangle them, so it is left alone.
+	 */
+	if (be->scanoutbpp != 8)
+		return 0;
+
 	return smoldrm_setclut(be->card, be->crtc_id, &clut) ? -1 : 0;
+}
+
+int smol2d_setrotation(void *backend_cntx, unsigned int degrees)
+{
+	struct drm_backend *be = backend_cntx;
+
+	if (!be)
+		return -1;
+
+	switch (degrees) {
+	case 0:
+		be->rot180 = false;
+		break;
+	case 180:
+		be->rot180 = true;
+		break;
+	default:
+		return -1;
+	}
+
+	return 0;
 }
 
 struct smol2d_tex *smol2d_getbackbuffer(void *backend_cntx)
@@ -531,8 +601,18 @@ int smol2d_present(void *backend_cntx)
 
 	buffer = &be->buffers[be->back];
 
-	smol2d_c8_copy(buffer->mapped, SMOLDRM_DUMBBUFFER_PITCH(buffer),
-		       be->backbuffer.pixels, be->backbuffer.tex.w, be->backbuffer.tex.h);
+	if (be->scanoutbpp == 8 && !be->rot180)
+		smol2d_c8_copy(buffer->mapped, SMOLDRM_DUMBBUFFER_PITCH(buffer),
+			       be->backbuffer.pixels, be->backbuffer.tex.w,
+			       be->backbuffer.tex.h);
+	else if (be->scanoutbpp == 8)
+		smol2d_c8_copy_rot180(buffer->mapped, SMOLDRM_DUMBBUFFER_PITCH(buffer),
+				      be->backbuffer.pixels, be->backbuffer.tex.w,
+				      be->backbuffer.tex.h);
+	else
+		smol2d_c8_copy_lut16(buffer->mapped, SMOLDRM_DUMBBUFFER_PITCH(buffer),
+				     be->backbuffer.pixels, be->backbuffer.tex.w,
+				     be->backbuffer.tex.h, be->lut16, be->rot180);
 
 	smoldrm_waitforvblank(be->card);
 

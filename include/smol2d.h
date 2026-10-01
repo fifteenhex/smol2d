@@ -87,6 +87,19 @@ int smol2d_tex_setkey(void *backend_cntx, struct smol2d_tex *tex, int key);
 
 int smol2d_tex_renderto(void *backend_cntx, struct smol2d_tex *tex, struct smol2d_drawlist *drawlist);
 
+/*
+ * Which way round the finished frame goes onto the screen. Handhelds often have
+ * the panel fitted upside down (the Miyoo Mini does), and on such a device there
+ * is nothing above us to put it right: the panel will not scan itself round and
+ * the display hardware has no mirror, so the turn has to be a pass over the
+ * frame. Doing it here means an app draws the right way up and knows nothing
+ * about it.
+ *
+ * 0 and 180 degrees, nothing else: a quarter turn changes the shape of the
+ * frame, which is a different thing to ask for than this.
+ */
+int smol2d_setrotation(void *backend_cntx, unsigned int degrees);
+
 /* Put the backbuffer onto the screen */
 
 int smol2d_present(void *backend_cntx);
@@ -239,6 +252,65 @@ static inline void smol2d_c8_copy(void *dst, unsigned int dstpitch,
 	for (row = 0; row < h; row++)
 		memcpy((uint8_t *)dst + (size_t)row * dstpitch,
 		       src + (size_t)row * w, w);
+}
+
+/*
+ * The same copy with the frame turned round: the last source row goes to the
+ * first destination row, backwards. There is no memcpy to be had, so this is
+ * worth a lot more cycles than the straight copy - about a pixel per iteration
+ * against a row at a time - and it is why rotation is something a backend is
+ * asked for rather than something it always does.
+ */
+static inline void smol2d_c8_copy_rot180(void *dst, unsigned int dstpitch,
+					 const uint8_t *src, unsigned int w,
+					 unsigned int h)
+{
+	unsigned int row, col;
+
+	for (row = 0; row < h; row++) {
+		uint8_t *d = (uint8_t *)dst + (size_t)row * dstpitch;
+		const uint8_t *s = src + (size_t)(h - 1 - row) * w + w;
+
+		for (col = 0; col < w; col++)
+			*d++ = *--s;
+	}
+}
+
+/*
+ * C8 out to a 16bpp scan-out buffer through a lookup table, because not every
+ * display can scan indexed colour out itself - the SigmaStar GOP, for one, has
+ * no C8 format at all, so the palette has to be applied here instead of by a
+ * CRTC CLUT. Optionally turns the frame round on the way, so a device that needs
+ * both pays for one pass and not two.
+ */
+static inline void smol2d_c8_copy_lut16(void *dst, unsigned int dstpitch,
+					const uint8_t *src, unsigned int w,
+					unsigned int h, const uint16_t *lut,
+					int rot180)
+{
+	unsigned int row, col;
+
+	for (row = 0; row < h; row++) {
+		uint16_t *d = (uint16_t *)((uint8_t *)dst + (size_t)row * dstpitch);
+
+		if (rot180) {
+			const uint8_t *s = src + (size_t)(h - 1 - row) * w + w;
+
+			for (col = 0; col < w; col++)
+				*d++ = lut[*--s];
+		} else {
+			const uint8_t *s = src + (size_t)row * w;
+
+			for (col = 0; col < w; col++)
+				*d++ = lut[*s++];
+		}
+	}
+}
+
+/* 8 bits a channel down to RGB565, which is what the lookup table holds */
+static inline uint16_t smol2d_rgb565(uint8_t r, uint8_t g, uint8_t b)
+{
+	return (uint16_t)(((r & 0xf8) << 8) | ((g & 0xfc) << 3) | (b >> 3));
 }
 
 #endif /* __SMOL2D_H */
