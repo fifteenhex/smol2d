@@ -1,0 +1,306 @@
+/*
+ * Self-test for the software helpers in smol2d.h: the fills, blits and copies
+ * for every depth against the C8 versions and against what they should do by
+ * hand. No display needed. Exits 0 when everything is as it should be.
+ */
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include <smol2d.h>
+
+static unsigned int failures;
+
+#define check(cond) do {							\
+	if (!(cond)) {								\
+		printf("%s:%d: %s\n", __FILE__, __LINE__, #cond);		\
+		failures++;							\
+	}									\
+} while (0)
+
+#define W	13
+#define H	7
+
+/* A surface of w x h pixels at bpp with a stride padded past the width */
+struct surface {
+	unsigned int w, h, bpp, stride;
+	uint8_t *pixels;
+};
+
+static void surface_init(struct surface *s, unsigned int w, unsigned int h,
+			 unsigned int bpp, unsigned int pad)
+{
+	s->w = w;
+	s->h = h;
+	s->bpp = bpp;
+	s->stride = w * bpp + pad;
+	s->pixels = calloc(s->stride, h);
+}
+
+static uint32_t at(const struct surface *s, unsigned int x, unsigned int y)
+{
+	return smol2d_px_get(s->pixels + (size_t)y * s->stride + (size_t)x * s->bpp,
+			     s->bpp);
+}
+
+static void set(struct surface *s, unsigned int x, unsigned int y, uint32_t p)
+{
+	smol2d_px_put(s->pixels + (size_t)y * s->stride + (size_t)x * s->bpp,
+		      s->bpp, p);
+}
+
+/* A pixel value that fits the depth and is not 0 or the key for any x, y */
+static uint32_t pattern(unsigned int bpp, unsigned int x, unsigned int y)
+{
+	uint32_t p = 0x01010101u * (uint32_t)(1 + x + y * 16);
+
+	switch (bpp) {
+	case 1:
+		return p & 0xff;
+	case 2:
+		return p & 0xffff;
+	default:
+		return p;
+	}
+}
+
+static void test_rect_clip(void)
+{
+	int x, y;
+	unsigned int w, h;
+
+	x = -2; y = -3; w = 5; h = 6;
+	check(smol2d_rect_clip(&x, &y, &w, &h, 10, 10));
+	check(x == 0 && y == 0 && w == 3 && h == 3);
+
+	x = 8; y = 8; w = 5; h = 5;
+	check(smol2d_rect_clip(&x, &y, &w, &h, 10, 10));
+	check(x == 8 && y == 8 && w == 2 && h == 2);
+
+	x = 10; y = 0; w = 1; h = 1;
+	check(!smol2d_rect_clip(&x, &y, &w, &h, 10, 10));
+
+	x = -5; y = 0; w = 5; h = 1;
+	check(!smol2d_rect_clip(&x, &y, &w, &h, 10, 10));
+
+	x = 0; y = 0; w = 0; h = 1;
+	check(!smol2d_rect_clip(&x, &y, &w, &h, 10, 10));
+
+	x = 2; y = 2; w = 3; h = 3;
+	check(smol2d_rect_clip(&x, &y, &w, &h, 10, 10));
+	check(x == 2 && y == 2 && w == 3 && h == 3);
+}
+
+static void test_fill(unsigned int bpp)
+{
+	struct surface s;
+	unsigned int x, y;
+	uint32_t p = pattern(bpp, 3, 3);
+
+	surface_init(&s, W, H, bpp, 3);
+
+	/* straddling two edges: only the part on the surface */
+	smol2d_px_fill(s.pixels, W, H, s.stride, bpp, -2, 4, 5, 10, p);
+	for (y = 0; y < H; y++) {
+		for (x = 0; x < W; x++) {
+			if (x < 3 && y >= 4)
+				check(at(&s, x, y) == p);
+			else
+				check(at(&s, x, y) == 0);
+		}
+	}
+
+	/* nothing past the stride is touched */
+	for (y = 0; y < H; y++) {
+		const uint8_t *tail = s.pixels + (size_t)y * s.stride + W * bpp;
+
+		check(!tail[0] && !tail[1] && !tail[2]);
+	}
+
+	free(s.pixels);
+}
+
+static void test_fill_masked(unsigned int bpp)
+{
+	struct surface s;
+	struct smol2d_mask mask;
+	unsigned int x, y;
+	uint32_t p = pattern(bpp, 1, 2);
+
+	surface_init(&s, W, H, bpp, 1);
+
+	mask.w = W;
+	mask.h = H;
+	mask.stride = (W + 7) / 8;
+	mask.bits = calloc(mask.stride, H);
+
+	/* every other pixel, on a diagonal */
+	for (y = 0; y < H; y++)
+		for (x = 0; x < W; x++)
+			if ((x + y) & 1)
+				mask.bits[y * mask.stride + x / 8] |= 0x80u >> (x % 8);
+
+	smol2d_px_fill_masked(s.pixels, W, H, s.stride, bpp, 0, 0, W, H, p, &mask);
+
+	for (y = 0; y < H; y++)
+		for (x = 0; x < W; x++)
+			check(at(&s, x, y) == (((x + y) & 1) ? p : 0));
+
+	free(mask.bits);
+	free(s.pixels);
+}
+
+static void test_blit(unsigned int bpp)
+{
+	struct surface src, dst;
+	unsigned int x, y;
+	const unsigned int sw = 4, sh = 3;
+	uint32_t key = pattern(bpp, 0, 0);
+
+	surface_init(&src, sw, sh, bpp, 2);
+	surface_init(&dst, W, H, bpp, 5);
+
+	for (y = 0; y < sh; y++)
+		for (x = 0; x < sw; x++)
+			set(&src, x, y, pattern(bpp, x, y));
+
+	/* the key is the top left pixel of the source and nothing else */
+	for (y = 0; y < sh; y++)
+		for (x = 0; x < sw; x++)
+			check((at(&src, x, y) == key) == (x == 0 && y == 0));
+
+	/* opaque, hanging off the bottom right */
+	smol2d_px_blit(dst.pixels, W, H, dst.stride, src.pixels, sw, sh, src.stride,
+		       bpp, W - 2, H - 2, -1);
+	for (y = 0; y < H; y++) {
+		for (x = 0; x < W; x++) {
+			if (x >= W - 2 && y >= H - 2)
+				check(at(&dst, x, y) == pattern(bpp, x - (W - 2), y - (H - 2)));
+			else
+				check(at(&dst, x, y) == 0);
+		}
+	}
+
+	/* keyed, in the middle: the keyed pixel leaves what was there */
+	memset(dst.pixels, 0, (size_t)dst.stride * H);
+	set(&dst, 2, 2, 0x5a);
+	smol2d_px_blit(dst.pixels, W, H, dst.stride, src.pixels, sw, sh, src.stride,
+		       bpp, 2, 2, (int)key);
+	check(at(&dst, 2, 2) == 0x5a);
+	for (y = 0; y < sh; y++)
+		for (x = 0; x < sw; x++)
+			if (x || y)
+				check(at(&dst, 2 + x, 2 + y) == pattern(bpp, x, y));
+
+	/* entirely off the surface: nothing happens */
+	smol2d_px_blit(dst.pixels, W, H, dst.stride, src.pixels, sw, sh, src.stride,
+		       bpp, W, 0, -1);
+	smol2d_px_blit(dst.pixels, W, H, dst.stride, src.pixels, sw, sh, src.stride,
+		       bpp, 0, H, -1);
+	check(at(&dst, W - 1, 0) == 0 && at(&dst, 0, H - 1) == 0);
+
+	free(src.pixels);
+	free(dst.pixels);
+}
+
+static void test_copy(unsigned int bpp)
+{
+	struct surface src, dst, rot;
+	unsigned int x, y;
+
+	surface_init(&src, W, H, bpp, 3);
+	surface_init(&dst, W, H, bpp, 7);
+	surface_init(&rot, W, H, bpp, 1);
+
+	for (y = 0; y < H; y++)
+		for (x = 0; x < W; x++)
+			set(&src, x, y, pattern(bpp, x, y));
+
+	smol2d_px_copy(dst.pixels, dst.stride, src.pixels, src.stride, W, H, bpp);
+	smol2d_px_copy_rot180(rot.pixels, rot.stride, src.pixels, src.stride, W, H, bpp);
+
+	for (y = 0; y < H; y++) {
+		for (x = 0; x < W; x++) {
+			check(at(&dst, x, y) == pattern(bpp, x, y));
+			check(at(&rot, x, y) == pattern(bpp, W - 1 - x, H - 1 - y));
+		}
+	}
+
+	/* turning it twice is the straight copy */
+	smol2d_px_copy_rot180(dst.pixels, dst.stride, rot.pixels, rot.stride, W, H, bpp);
+	for (y = 0; y < H; y++)
+		for (x = 0; x < W; x++)
+			check(at(&dst, x, y) == pattern(bpp, x, y));
+
+	free(src.pixels);
+	free(dst.pixels);
+	free(rot.pixels);
+}
+
+/* The one byte helpers and the any depth ones at one byte are the same thing */
+static void test_c8_agrees(void)
+{
+	uint8_t a[W * H], b[W * H], src[4 * 3], out_a[W * H], out_b[W * H];
+	unsigned int i;
+
+	for (i = 0; i < sizeof(src); i++)
+		src[i] = (uint8_t)(i % 3 ? i : 7);
+
+	memset(a, 1, sizeof(a));
+	memset(b, 1, sizeof(b));
+	smol2d_c8_fill(a, W, H, -1, 2, 4, 20, 9);
+	smol2d_px_fill(b, W, H, W, 1, -1, 2, 4, 20, 9);
+	check(!memcmp(a, b, sizeof(a)));
+
+	smol2d_c8_blit(a, W, H, src, 4, 3, 11, 5, 7);
+	smol2d_px_blit(b, W, H, W, src, 4, 3, 4, 1, 11, 5, 7);
+	check(!memcmp(a, b, sizeof(a)));
+
+	smol2d_c8_copy_rot180(out_a, W, a, W, H);
+	smol2d_px_copy_rot180(out_b, W, b, W, W, H, 1);
+	check(!memcmp(out_a, out_b, sizeof(out_a)));
+}
+
+static void test_colours(void)
+{
+	const struct smol2d_colour c = { .chunky = { .r = 0xff, .g = 0x80, .b = 0x08 } };
+	const struct smol2d_colour i = { .indexed = { .index = 200 } };
+
+	check(smol2d_cs_bpp(SMOL2D_CS_C8) == 1);
+	check(smol2d_cs_bpp(SMOL2D_CS_RGB565) == 2);
+	check(smol2d_cs_bpp(SMOL2D_CS_ARGB8888) == 4);
+
+	check(smol2d_rgb565(0xff, 0xff, 0xff) == 0xffff);
+	check(smol2d_rgb565(0xff, 0, 0) == 0xf800);
+	check(smol2d_rgb565(0, 0xff, 0) == 0x07e0);
+	check(smol2d_rgb565(0, 0, 0xff) == 0x001f);
+
+	check(smol2d_colour_pixel(SMOL2D_CS_C8, &i) == 200);
+	check(smol2d_colour_pixel(SMOL2D_CS_RGB565, &c) == 0xfc01);
+	check(smol2d_colour_pixel(SMOL2D_CS_ARGB8888, &c) == 0xffff8008);
+}
+
+int main(void)
+{
+	static const unsigned int depths[] = { 1, 2, 4 };
+	unsigned int i;
+
+	test_rect_clip();
+	test_colours();
+	test_c8_agrees();
+
+	for (i = 0; i < sizeof(depths) / sizeof(depths[0]); i++) {
+		test_fill(depths[i]);
+		test_fill_masked(depths[i]);
+		test_blit(depths[i]);
+		test_copy(depths[i]);
+	}
+
+	if (failures) {
+		printf("%u checks failed\n", failures);
+		return 1;
+	}
+
+	printf("ok\n");
+	return 0;
+}

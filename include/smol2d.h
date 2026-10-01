@@ -50,15 +50,45 @@ struct smol2d_drawlist {
 	unsigned int nsprites;
 };
 
+/*
+ * What a pixel is. Everything in a session is one of these: the backbuffer,
+ * every texture, the pixels handed to smol2d_tex_load() and the key given to
+ * smol2d_tex_setkey(). A colour is given as a struct smol2d_colour and the
+ * backend turns it into a pixel: indexed.index for C8, chunky.r/g/b for the
+ * true colour spaces, and a true colour fill is always opaque - alpha only
+ * comes in through loaded pixel data, and a blit carries it across unchanged
+ * rather than blending with it.
+ */
 enum smol2d_colourspace {
-	/* 8bit indexed colour */
-	SMOL2D_CS_C8
+	/* 8bit indexed colour, one byte a pixel */
+	SMOL2D_CS_C8,
+	/* 16bpp, a native endian uint16_t of 5:6:5 red high */
+	SMOL2D_CS_RGB565,
+	/* 32bpp, a native endian uint32_t of 0xAARRGGBB */
+	SMOL2D_CS_ARGB8888,
 };
+
+static inline unsigned int smol2d_cs_bpp(enum smol2d_colourspace cs)
+{
+	switch (cs) {
+	case SMOL2D_CS_C8:
+		return 1;
+	case SMOL2D_CS_RGB565:
+		return 2;
+	case SMOL2D_CS_ARGB8888:
+		return 4;
+	}
+
+	return 0;
+}
 
 /* Bring up the backend */
 int smol2d_init(void **backend_cntx, enum smol2d_colourspace cs);
 
-/* For indexed colour modes set the palette */
+/*
+ * For indexed colour modes set the palette. A true colour backend has no use
+ * for one and accepts it without doing anything.
+ */
 int smol2d_setpalette(void *backend_cntx, const struct smol2d_palette *palette);
 
 int smol2d_setclip(void *backend_cntx, const struct smol2d_rect *clip);
@@ -79,10 +109,21 @@ int smol2d_tex_create(void *backend_cntx,
 
 void smol2d_tex_destroy(void *backend_cntx, struct smol2d_tex *tex);
 
+/*
+ * Fill a texture from memory: w * h pixels in the session's colourspace, rows
+ * packed with nothing between them.
+ */
 int smol2d_tex_load(void *backend_cntx, struct smol2d_tex *tex, const uint8_t *pixels);
 
 int smol2d_tex_clear(void *backend_cntx, struct smol2d_tex *tex, const struct smol2d_colour *colour);
 
+/*
+ * Pixels of a texture that a blit leaves out, or -1 for none. The key is a
+ * raw pixel in the session's colourspace - an index, an RGB565 word, or
+ * 0xAARRGGBB - compared exactly, and it has to fit in a non-negative int, so
+ * an ARGB8888 key has alpha below 0x80. 0 is the usual one there: it is what
+ * a transparent pixel in loaded data looks like.
+ */
 int smol2d_tex_setkey(void *backend_cntx, struct smol2d_tex *tex, int key);
 
 int smol2d_tex_renderto(void *backend_cntx, struct smol2d_tex *tex, struct smol2d_drawlist *drawlist);
@@ -311,6 +352,246 @@ static inline void smol2d_c8_copy_lut16(void *dst, unsigned int dstpitch,
 static inline uint16_t smol2d_rgb565(uint8_t r, uint8_t g, uint8_t b)
 {
 	return (uint16_t)(((r & 0xf8) << 8) | ((g & 0xfc) << 3) | (b >> 3));
+}
+
+static inline uint32_t smol2d_argb8888(uint8_t a, uint8_t r, uint8_t g, uint8_t b)
+{
+	return ((uint32_t)a << 24) | ((uint32_t)r << 16) | ((uint32_t)g << 8) | b;
+}
+
+/* A colour as the pixel it is in a colourspace; a true colour fill is opaque */
+static inline uint32_t smol2d_colour_pixel(enum smol2d_colourspace cs,
+					   const struct smol2d_colour *colour)
+{
+	switch (cs) {
+	case SMOL2D_CS_C8:
+		return colour->indexed.index;
+	case SMOL2D_CS_RGB565:
+		return smol2d_rgb565(colour->chunky.r, colour->chunky.g,
+				     colour->chunky.b);
+	case SMOL2D_CS_ARGB8888:
+		return smol2d_argb8888(0xff, colour->chunky.r, colour->chunky.g,
+				       colour->chunky.b);
+	}
+
+	return 0;
+}
+
+/*
+ * The same helpers again for any depth. bpp is bytes a pixel, 1, 2 or 4, a
+ * pixel is passed around as a uint32_t whatever its depth, and every stride
+ * is in bytes - a buffer the display or a 2D engine gave out has rows padded
+ * to whatever it likes, so the row length is never assumed to be the width.
+ * The C8 helpers above are the one byte case written out straight, and they
+ * stay as they are for the backends that only do C8.
+ */
+static inline void smol2d_px_fillrow(uint8_t *to, unsigned int n,
+				     unsigned int bpp, uint32_t pixel)
+{
+	unsigned int i;
+
+	switch (bpp) {
+	case 1:
+		memset(to, (int)pixel, n);
+		break;
+	case 2:
+		for (i = 0; i < n; i++)
+			((uint16_t *)to)[i] = (uint16_t)pixel;
+		break;
+	case 4:
+		for (i = 0; i < n; i++)
+			((uint32_t *)to)[i] = pixel;
+		break;
+	}
+}
+
+static inline uint32_t smol2d_px_get(const uint8_t *from, unsigned int bpp)
+{
+	switch (bpp) {
+	case 1:
+		return *from;
+	case 2:
+		return *(const uint16_t *)from;
+	case 4:
+		return *(const uint32_t *)from;
+	}
+
+	return 0;
+}
+
+static inline void smol2d_px_put(uint8_t *to, unsigned int bpp, uint32_t pixel)
+{
+	switch (bpp) {
+	case 1:
+		*to = (uint8_t)pixel;
+		break;
+	case 2:
+		*(uint16_t *)to = (uint16_t)pixel;
+		break;
+	case 4:
+		*(uint32_t *)to = pixel;
+		break;
+	}
+}
+
+/*
+ * Clip a rectangle to a surface, in place. False when nothing of it is left,
+ * and then x, y, w and h are not to be trusted.
+ */
+static inline int smol2d_rect_clip(int *x, int *y, unsigned int *w,
+				   unsigned int *h, unsigned int surfw,
+				   unsigned int surfh)
+{
+	if (*x < 0) {
+		if ((unsigned int)-*x >= *w)
+			return 0;
+		*w -= (unsigned int)-*x;
+		*x = 0;
+	}
+
+	if (*y < 0) {
+		if ((unsigned int)-*y >= *h)
+			return 0;
+		*h -= (unsigned int)-*y;
+		*y = 0;
+	}
+
+	if ((unsigned int)*x >= surfw || (unsigned int)*y >= surfh)
+		return 0;
+
+	if (*w > surfw - (unsigned int)*x)
+		*w = surfw - (unsigned int)*x;
+	if (*h > surfh - (unsigned int)*y)
+		*h = surfh - (unsigned int)*y;
+
+	return *w && *h;
+}
+
+static inline void smol2d_px_fill_masked(uint8_t *dst, unsigned int dstw,
+					 unsigned int dsth, unsigned int dststride,
+					 unsigned int bpp, int x, int y,
+					 unsigned int w, unsigned int h,
+					 uint32_t pixel,
+					 const struct smol2d_mask *mask)
+{
+	unsigned int row, col;
+
+	if (!smol2d_rect_clip(&x, &y, &w, &h, dstw, dsth))
+		return;
+
+	for (row = 0; row < h; row++) {
+		unsigned int dy = (unsigned int)y + row;
+		uint8_t *to = dst + (size_t)dy * dststride + (size_t)x * bpp;
+
+		if (!mask) {
+			smol2d_px_fillrow(to, w, bpp, pixel);
+			continue;
+		}
+
+		for (col = 0; col < w; col++) {
+			if (smol2d_mask_bit(mask, (unsigned int)x + col, dy))
+				smol2d_px_put(to + (size_t)col * bpp, bpp, pixel);
+		}
+	}
+}
+
+static inline void smol2d_px_fill(uint8_t *dst, unsigned int dstw, unsigned int dsth,
+				  unsigned int dststride, unsigned int bpp,
+				  int x, int y, unsigned int w, unsigned int h,
+				  uint32_t pixel)
+{
+	smol2d_px_fill_masked(dst, dstw, dsth, dststride, bpp, x, y, w, h,
+			      pixel, NULL);
+}
+
+/*
+ * Blit a whole source onto a destination at x, y, leaving out source pixels
+ * equal to key unless key is negative. Clipped to the destination.
+ */
+static inline void smol2d_px_blit(uint8_t *dst, unsigned int dstw, unsigned int dsth,
+				  unsigned int dststride,
+				  const uint8_t *src, unsigned int srcw,
+				  unsigned int srch, unsigned int srcstride,
+				  unsigned int bpp, unsigned int x, unsigned int y,
+				  int key)
+{
+	unsigned int w, h, row, col;
+
+	if (x >= dstw || y >= dsth)
+		return;
+
+	w = srcw < dstw - x ? srcw : dstw - x;
+	h = srch < dsth - y ? srch : dsth - y;
+
+	for (row = 0; row < h; row++) {
+		const uint8_t *from = src + (size_t)row * srcstride;
+		uint8_t *to = dst + (size_t)(y + row) * dststride + (size_t)x * bpp;
+
+		if (key < 0) {
+			memcpy(to, from, (size_t)w * bpp);
+			continue;
+		}
+
+		for (col = 0; col < w; col++) {
+			uint32_t p = smol2d_px_get(from + (size_t)col * bpp, bpp);
+
+			if (p != (uint32_t)key)
+				smol2d_px_put(to + (size_t)col * bpp, bpp, p);
+		}
+	}
+}
+
+static inline void smol2d_px_copy(void *dst, unsigned int dstpitch,
+				  const uint8_t *src, unsigned int srcpitch,
+				  unsigned int w, unsigned int h, unsigned int bpp)
+{
+	unsigned int row;
+
+	for (row = 0; row < h; row++)
+		memcpy((uint8_t *)dst + (size_t)row * dstpitch,
+		       src + (size_t)row * srcpitch, (size_t)w * bpp);
+}
+
+/*
+ * The copy turned round, as smol2d_c8_copy_rot180() but for any depth: a
+ * pixel per iteration again, read backwards, which is the pass a 2D engine
+ * is worth having for.
+ */
+static inline void smol2d_px_copy_rot180(void *dst, unsigned int dstpitch,
+					 const uint8_t *src, unsigned int srcpitch,
+					 unsigned int w, unsigned int h,
+					 unsigned int bpp)
+{
+	unsigned int row, col;
+
+	for (row = 0; row < h; row++) {
+		uint8_t *d = (uint8_t *)dst + (size_t)row * dstpitch;
+		const uint8_t *s = src + (size_t)(h - 1 - row) * srcpitch +
+				   (size_t)w * bpp;
+
+		switch (bpp) {
+		case 1:
+			for (col = 0; col < w; col++)
+				*d++ = *--s;
+			break;
+		case 2: {
+			uint16_t *d16 = (uint16_t *)d;
+			const uint16_t *s16 = (const uint16_t *)s;
+
+			for (col = 0; col < w; col++)
+				*d16++ = *--s16;
+			break;
+		}
+		case 4: {
+			uint32_t *d32 = (uint32_t *)d;
+			const uint32_t *s32 = (const uint32_t *)s;
+
+			for (col = 0; col < w; col++)
+				*d32++ = *--s32;
+			break;
+		}
+		}
+	}
 }
 
 #endif /* __SMOL2D_H */
