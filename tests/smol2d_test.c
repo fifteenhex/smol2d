@@ -21,7 +21,10 @@ static unsigned int failures;
 #define W	13
 #define H	7
 
-/* A surface of w x h pixels at bpp with a stride padded past the width */
+/*
+ * A surface of w x h pixels at bpp with a stride padded past the width by pad
+ * pixels, since a stride is a whole number of pixels.
+ */
 struct surface {
 	unsigned int w, h, bpp, stride;
 	uint8_t *pixels;
@@ -33,7 +36,7 @@ static void surface_init(struct surface *s, unsigned int w, unsigned int h,
 	s->w = w;
 	s->h = h;
 	s->bpp = bpp;
-	s->stride = w * bpp + pad;
+	s->stride = (w + pad) * bpp;
 	s->pixels = calloc(s->stride, h);
 }
 
@@ -110,12 +113,9 @@ static void test_fill(unsigned int bpp)
 		}
 	}
 
-	/* nothing past the stride is touched */
-	for (y = 0; y < H; y++) {
-		const uint8_t *tail = s.pixels + (size_t)y * s.stride + W * bpp;
-
-		check(!tail[0] && !tail[1] && !tail[2]);
-	}
+	/* nothing past the width is touched */
+	for (y = 0; y < H; y++)
+		check(at(&s, W, y) == 0 && at(&s, W + 2, y) == 0);
 
 	free(s.pixels);
 }

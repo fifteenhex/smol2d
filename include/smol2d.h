@@ -382,6 +382,8 @@ static inline uint32_t smol2d_colour_pixel(enum smol2d_colourspace cs,
  * pixel is passed around as a uint32_t whatever its depth, and every stride
  * is in bytes - a buffer the display or a 2D engine gave out has rows padded
  * to whatever it likes, so the row length is never assumed to be the width.
+ * A stride is a whole number of pixels, though, and a buffer starts on a
+ * pixel boundary: the pixels are read and written as the words they are.
  * The C8 helpers above are the one byte case written out straight, and they
  * stay as they are for the backends that only do C8.
  */
