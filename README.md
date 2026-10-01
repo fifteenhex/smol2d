@@ -6,6 +6,25 @@
 - SDL backend for easier development/testing.
 - Pull in smolinput and smolalsa to do input and sound too.
 
+## Colourspaces
+
+A session is one of `SMOL2D_CS_C8` (indexed, a palette), `SMOL2D_CS_RGB565`
+or `SMOL2D_CS_ARGB8888` throughout: the backbuffer, every texture, the pixels
+given to `smol2d_tex_load()` and the key given to `smol2d_tex_setkey()` are all
+in it. See the top of `include/smol2d.h` for what a pixel is in each.
+
+## The DRM backend on a SigmaStar
+
+The DRM backend draws true colour through the SoC's 2D engine (the GE) with
+libge, and does everything on the CPU where it cannot: no device, an indexed
+session, a surface the engine cannot reach. It says which at open. libge is
+expected next door (`../libge`) or wherever `LIBGEDIR` says; without it the
+backend is the software paths.
+
+    SMOL2D_ROTATE=180         the panel is upside down, turn the frame round
+    SMOL2D_NOGE=1             software only, for comparing
+    SMOL2D_GE_MIN_PIXELS=n    fills smaller than n pixels stay on the CPU (4096)
+
 ## Watching a frame get built
 
 The SDL backend can open a second window showing how a frame is drawn: the
