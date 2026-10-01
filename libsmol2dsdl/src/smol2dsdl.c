@@ -157,6 +157,23 @@ err_quit:
 	return fail();
 }
 
+/*
+ * A surface somebody else is scanning out is a thing a display has; the
+ * window is SDL's and there is nothing to hand over.
+ */
+int smol2d_init_surfaces(void **backend_cntx, enum smol2d_colourspace cs,
+			 const struct smol2d_surface *surfaces,
+			 unsigned int nsurfaces)
+{
+	(void)backend_cntx;
+	(void)cs;
+	(void)surfaces;
+	(void)nsurfaces;
+
+	SDL_SetError("the SDL backend has no surfaces of anybody else's to draw into");
+	return fail();
+}
+
 int smol2d_setpalette(void *backend_cntx, const struct smol2d_palette *palette)
 {
 	struct sdl_backend *be = backend_cntx;

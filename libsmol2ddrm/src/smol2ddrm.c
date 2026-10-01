@@ -15,11 +15,11 @@
 #endif
 
 #include <smoldrm.h>
+#include <drm/drm_fourcc.h>
 
 #include <smol2d.h>
 
 #ifdef SMOL2D_HAVE_GE
-#include <drm/drm_fourcc.h>
 #include <libge.h>
 #endif
 
@@ -34,6 +34,10 @@
  * write-combining memory, which the CPU writes to as fast as anything but
  * reads back slowly, so a surface that the engine cannot reach is kept in
  * plain memory instead and the CPU does whatever is asked of it there.
+ *
+ * A surface somebody else owns is a dma-buf fd: mapped for the CPU, and
+ * registered with the engine by the fd, since there is no GEM handle of ours
+ * to export.
  */
 struct drm_tex {
 	struct smol2d_tex tex;
@@ -43,6 +47,9 @@ struct drm_tex {
 	bool builtin;
 	bool dumb;
 	struct smoldrm_dumbbuffer buffer;
+	/* -1 unless imported, and then the owner's fd and how much is mapped */
+	int dmabuf;
+	size_t mapped;
 #ifdef SMOL2D_HAVE_GE
 	/* 0 when the engine cannot reach it */
 	struct libge_surface ge;
@@ -51,12 +58,21 @@ struct drm_tex {
 
 struct drm_backend {
 	int card;
+	/*
+	 * Whether the display is ours: DRM master, the mode, the plane and the
+	 * flipping between two scan-out buffers. When it is somebody else's we
+	 * have one of their surfaces and present() is the pass into it, and the
+	 * card - if it opened at all - is only for allocating surfaces the
+	 * engine can reach.
+	 */
+	bool owned;
 	uint32_t conn_id;
 	uint32_t crtc_id;
 	struct drm_mode_modeinfo mode;
 	enum smol2d_colourspace cs;
 	unsigned int bpp;
 	struct drm_tex scanout[NBUFFERS];
+	unsigned int nscanout;
 	unsigned int back;
 	/*
 	 * 8 when the display scans indexed colour out itself and the palette is
@@ -198,14 +214,23 @@ static void sw_blit(const struct drm_backend *be, struct drm_tex *dst,
 static bool ge_register(struct drm_backend *be, struct drm_tex *t)
 {
 	uint32_t handle;
+	int ret;
 
-	if (!be->hasge || !t->dumb)
+	if (!be->hasge)
 		return false;
 
 	if (t->tex.w > GE_MAX_W || t->tex.h > GE_MAX_H || t->stride > GE_MAX_PITCH)
 		return false;
 
-	if (libge_register_gem(&be->ge, be->card, t->buffer.dmcb.handle, &handle))
+	if (t->dumb)
+		ret = libge_register_gem(&be->ge, be->card, t->buffer.dmcb.handle,
+					 &handle);
+	else if (t->dmabuf >= 0)
+		ret = libge_register_buffer(&be->ge, t->dmabuf, &handle);
+	else
+		return false;
+
+	if (ret)
 		return false;
 
 	t->ge.handle = handle;
@@ -259,7 +284,7 @@ static void ge_close(struct drm_backend *be)
 		return;
 
 	ge_freepresentjobs(be);
-	for (i = 0; i < NBUFFERS; i++)
+	for (i = 0; i < be->nscanout; i++)
 		ge_unregister(be, &be->scanout[i]);
 	ge_unregister(be, &be->backbuffer);
 	libge_close(&be->ge);
@@ -306,7 +331,7 @@ static const char *ge_open(struct drm_backend *be)
 	if (getenv("SMOL2D_GE_MIN_PIXELS"))
 		be->geminpixels = (unsigned int)atoi(getenv("SMOL2D_GE_MIN_PIXELS"));
 
-	for (i = 0; i < NBUFFERS; i++) {
+	for (i = 0; i < be->nscanout; i++) {
 		if (!ge_register(be, &be->scanout[i])) {
 			ge_close(be);
 			return "scan-out buffer is out of the GE's reach";
@@ -616,7 +641,7 @@ static inline int ge_present(struct drm_backend *be, struct drm_tex *dst,
  */
 static int tex_dumb(struct drm_backend *be, struct drm_tex *t)
 {
-	if (t->tex.w > 0xffff || t->tex.h > 0xffff)
+	if (be->card < 0 || t->tex.w > 0xffff || t->tex.h > 0xffff)
 		return -1;
 
 	if (smoldrm_createdumbbuffer(be->card, (uint16_t)t->tex.w,
@@ -644,21 +669,32 @@ static void tex_release(struct drm_backend *be, struct drm_tex *t)
 	if (t->dumb) {
 		smoldrm_cleanupdumbbuffer(&t->buffer);
 		memset(&t->buffer, 0, sizeof(t->buffer));
+	} else if (t->dmabuf >= 0) {
+		/* the mapping is ours; the fd stays the owner's */
+		if (t->pixels)
+			munmap(t->pixels, t->mapped);
 	} else {
 		free(t->pixels);
 	}
 
 	t->pixels = NULL;
 	t->dumb = false;
+	t->dmabuf = -1;
 }
 
-static int tex_init(struct drm_backend *be, struct drm_tex *t,
-		    unsigned int width, unsigned int height)
+static void tex_reset(struct drm_tex *t, unsigned int width, unsigned int height)
 {
 	memset(t, 0, sizeof(*t));
 	t->tex.w = width;
 	t->tex.h = height;
 	t->key = -1;
+	t->dmabuf = -1;
+}
+
+static int tex_init(struct drm_backend *be, struct drm_tex *t,
+		    unsigned int width, unsigned int height)
+{
+	tex_reset(t, width, height);
 
 	if (ge_active(be) && !tex_dumb(be, t)) {
 		if (ge_register(be, t))
@@ -689,10 +725,7 @@ static int scanout_init(struct drm_backend *be, struct drm_tex *t,
 {
 	struct drm_mode_fb_cmd fbcmd = { 0 };
 
-	memset(t, 0, sizeof(*t));
-	t->tex.w = be->mode.hdisplay;
-	t->tex.h = be->mode.vdisplay;
-	t->key = -1;
+	tex_reset(t, be->mode.hdisplay, be->mode.vdisplay);
 	t->builtin = true;
 
 	if (smoldrm_createdumbbuffer(be->card, be->mode.hdisplay,
@@ -756,57 +789,163 @@ static int scanout_create(struct drm_backend *be)
 			return -1;
 	}
 
+	be->nscanout = 1;
 	for (i = 1; i < NBUFFERS; i++) {
 		if (scanout_init(be, &be->scanout[i], be->scanoutbpp, be->scanoutbpp))
-			goto err;
+			return -1;
+		be->nscanout++;
 	}
 
 	return 0;
-
-err:
-	while (i--)
-		tex_release(be, &be->scanout[i]);
-	return -1;
 }
 
-int smol2d_init(void **backend_cntx, enum smol2d_colourspace cs)
-{
-	struct drm_mode_card_res __smoldrm_cleanup_resources res = { 0 };
-	struct drm_backend *be;
-	const char *noge;
-	unsigned int i;
-	int card;
+/* The fourcc as DRM spells it, for a message */
+#define FOURCC_ARGS(_f) (char)((_f) & 0xff), (char)(((_f) >> 8) & 0xff), \
+			(char)(((_f) >> 16) & 0xff), (char)(((_f) >> 24) & 0xff)
 
-	if (!backend_cntx)
+/*
+ * What present() can turn a session into: its own format, or RG16 for C8 with
+ * the palette applied on the way, exactly as for a display that has no C8.
+ * XR24 is taken for ARGB8888 too: a fill is opaque and a blit carries alpha
+ * across, so what lands in the unused byte is 0xff or the app's own.
+ */
+static uint8_t surfacebpp(enum smol2d_colourspace cs, uint32_t fourcc)
+{
+	switch (fourcc) {
+	case DRM_FORMAT_C8:
+		return cs == SMOL2D_CS_C8 ? 8 : 0;
+	case DRM_FORMAT_RGB565:
+		return cs == SMOL2D_CS_C8 || cs == SMOL2D_CS_RGB565 ? 16 : 0;
+	case DRM_FORMAT_ARGB8888:
+	case DRM_FORMAT_XRGB8888:
+		return cs == SMOL2D_CS_ARGB8888 ? 32 : 0;
+	}
+
+	return 0;
+}
+
+static const char *csname(enum smol2d_colourspace cs)
+{
+	switch (cs) {
+	case SMOL2D_CS_C8:
+		return "C8";
+	case SMOL2D_CS_RGB565:
+		return "RGB565";
+	case SMOL2D_CS_ARGB8888:
+		return "ARGB8888";
+	}
+
+	return "?";
+}
+
+static uint32_t csfourcc(enum smol2d_colourspace cs)
+{
+	switch (cs) {
+	case SMOL2D_CS_C8:
+		return DRM_FORMAT_C8;
+	case SMOL2D_CS_RGB565:
+		return DRM_FORMAT_RGB565;
+	case SMOL2D_CS_ARGB8888:
+		return DRM_FORMAT_ARGB8888;
+	}
+
+	return 0;
+}
+
+/*
+ * Somebody else's surface as a scan-out buffer of ours: mapped for the CPU
+ * and, when the engine is in use, registered with it by the fd. A dma-buf
+ * exported from a DRM GEM buffer maps from offset 0 for its whole size.
+ */
+static int surface_import(struct drm_backend *be, struct drm_tex *t,
+			  const struct smol2d_surface *surface)
+{
+	uint32_t fourcc = surface->fourcc ? surface->fourcc : csfourcc(be->cs);
+	uint8_t bpp = surfacebpp(be->cs, fourcc);
+	void *mapped;
+
+	if (surface->fd < 0 || !surface->width || !surface->height) {
+		printf("smol2d: no surface to draw into\n");
 		return -1;
+	}
+
+	if (!bpp) {
+		printf("smol2d: the surface is %c%c%c%c, which a %s session cannot be presented into\n",
+		       FOURCC_ARGS(fourcc), csname(be->cs));
+		return -1;
+	}
+
+	if (surface->stride < surface->width * (bpp / 8)) {
+		printf("smol2d: surface stride %u is short of %u pixels at %u bits\n",
+		       surface->stride, surface->width, bpp);
+		return -1;
+	}
+
+	tex_reset(t, surface->width, surface->height);
+	t->builtin = true;
+	t->stride = surface->stride;
+	t->mapped = (size_t)surface->stride * surface->height;
+
+	mapped = mmap(NULL, t->mapped, PROT_READ | PROT_WRITE, MAP_SHARED,
+		      surface->fd, 0);
+	if (mapped == MAP_FAILED) {
+		printf("smol2d: could not map the surface: %d\n", errno);
+		return -1;
+	}
+
+	t->pixels = mapped;
+	t->dmabuf = surface->fd;
+	be->scanoutbpp = bpp;
+
+	return 0;
+}
+
+static void backend_destroy(struct drm_backend *be)
+{
+	unsigned int i;
+
+	ge_close(be);
+	tex_release(be, &be->backbuffer);
+	for (i = 0; i < be->nscanout; i++)
+		tex_release(be, &be->scanout[i]);
+
+	if (be->card >= 0) {
+		if (be->owned)
+			smoldrm_close(be->card);
+		else
+			close(be->card);
+	}
+
+	free(be);
+}
+
+static struct drm_backend *backend_new(enum smol2d_colourspace cs)
+{
+	struct drm_backend *be;
 
 	if (!smol2d_cs_bpp(cs))
-		return -1;
-
-	card = smoldrm_open(getenv("SMOL2D_DRM_CARD"));
-	if (card < 0)
-		return -1;
+		return NULL;
 
 	be = calloc(1, sizeof(*be));
 	if (!be)
-		goto err_close;
+		return NULL;
 
-	be->card = card;
+	be->card = -1;
 	be->cs = cs;
 	be->bpp = smol2d_cs_bpp(cs);
 	be->start = now_ns();
+	be->backbuffer.dmabuf = -1;
 #ifdef SMOL2D_HAVE_GE
 	be->ge.fd = -1;
 #endif
 
-	if (smoldrm_getresources(card, &res))
-		goto err_free;
+	return be;
+}
 
-	if (findoutput(card, &res, &be->conn_id, &be->crtc_id, &be->mode))
-		goto err_free;
-
-	if (scanout_create(be))
-		goto err_free;
+/* What the two ways in share once the scan-out buffers exist */
+static int backend_finish(struct drm_backend *be, void **backend_cntx)
+{
+	const char *noge;
 
 	/*
 	 * Which way round the frame goes out. The environment is the way to
@@ -815,12 +954,6 @@ int smol2d_init(void **backend_cntx, enum smol2d_colourspace cs)
 	 */
 	if (getenv("SMOL2D_ROTATE"))
 		be->rot180 = atoi(getenv("SMOL2D_ROTATE")) == 180;
-
-	if (smoldrm_attachdumbbuffertocrtc(&be->scanout[0].buffer, be->conn_id,
-					   be->crtc_id, &be->mode))
-		goto err_scanout;
-
-	be->back = 1;
 
 	/*
 	 * The engine, if there is one for this session, has to be open before
@@ -831,14 +964,14 @@ int smol2d_init(void **backend_cntx, enum smol2d_colourspace cs)
 	 */
 	noge = ge_open(be);
 	if (tex_init(be, &be->backbuffer, be->mode.hdisplay, be->mode.vdisplay))
-		goto err_ge;
+		return -1;
 #ifdef SMOL2D_HAVE_GE
 	if (be->hasge && !be->backbuffer.ge.handle) {
 		tex_release(be, &be->backbuffer);
 		ge_close(be);
 		noge = "backbuffer is out of the GE's reach";
 		if (tex_init(be, &be->backbuffer, be->mode.hdisplay, be->mode.vdisplay))
-			goto err_scanout;
+			return -1;
 	}
 #endif
 	be->backbuffer.builtin = true;
@@ -850,17 +983,150 @@ int smol2d_init(void **backend_cntx, enum smol2d_colourspace cs)
 
 	*backend_cntx = be;
 	return 0;
+}
 
-err_ge:
-	ge_close(be);
-err_scanout:
-	for (i = 0; i < NBUFFERS; i++)
-		tex_release(be, &be->scanout[i]);
-err_free:
-	free(be);
-err_close:
-	smoldrm_close(card);
+static int init_owned(void **backend_cntx, enum smol2d_colourspace cs)
+{
+	struct drm_mode_card_res __smoldrm_cleanup_resources res = { 0 };
+	struct drm_backend *be;
+
+	be = backend_new(cs);
+	if (!be)
+		return -1;
+
+	be->card = smoldrm_open(getenv("SMOL2D_DRM_CARD"));
+	if (be->card < 0)
+		goto err;
+	be->owned = true;
+
+	if (smoldrm_getresources(be->card, &res))
+		goto err;
+
+	if (findoutput(be->card, &res, &be->conn_id, &be->crtc_id, &be->mode))
+		goto err;
+
+	if (scanout_create(be))
+		goto err;
+
+	if (smoldrm_attachdumbbuffertocrtc(&be->scanout[0].buffer, be->conn_id,
+					   be->crtc_id, &be->mode))
+		goto err;
+
+	be->back = 1;
+
+	printf("smol2d: owning the display, %ux%u\n", be->mode.hdisplay,
+	       be->mode.vdisplay);
+
+	if (backend_finish(be, backend_cntx))
+		goto err;
+
+	return 0;
+
+err:
+	backend_destroy(be);
 	return -1;
+}
+
+int smol2d_init_surfaces(void **backend_cntx, enum smol2d_colourspace cs,
+			 const struct smol2d_surface *surfaces,
+			 unsigned int nsurfaces)
+{
+	struct drm_backend *be;
+	const char *card;
+
+	if (!backend_cntx || !surfaces || nsurfaces != 1)
+		return -1;
+
+	be = backend_new(cs);
+	if (!be)
+		return -1;
+
+	/*
+	 * The card is for allocating the backbuffer and textures as dumb
+	 * buffers the engine can reach, which takes no mastering - only
+	 * modesetting does, and that is the owner's. Without the card the
+	 * surfaces are plain memory and the engine, which cannot reach plain
+	 * memory, stays out of it: the usual software fallback.
+	 */
+	card = getenv("SMOL2D_DRM_CARD");
+	be->card = open(card ? card : "/dev/dri/card0", O_RDWR | O_CLOEXEC);
+
+	if (surface_import(be, &be->scanout[0], &surfaces[0]))
+		goto err;
+	be->nscanout = 1;
+	be->back = 0;
+
+	/* the frame is the surface's size; mode is only ever read for that */
+	be->mode.hdisplay = (uint16_t)surfaces[0].width;
+	be->mode.vdisplay = (uint16_t)surfaces[0].height;
+
+	printf("smol2d: drawing into a %ux%u %c%c%c%c surface somebody else is scanning out\n",
+	       surfaces[0].width, surfaces[0].height,
+	       FOURCC_ARGS(surfaces[0].fourcc ? surfaces[0].fourcc : csfourcc(cs)));
+
+	if (backend_finish(be, backend_cntx))
+		goto err;
+
+	return 0;
+
+err:
+	backend_destroy(be);
+	return -1;
+}
+
+/* <w>x<h>:<fourcc>:<stride>, as in 640x480:RG16:1280 */
+static int parsesurface(const char *spec, struct smol2d_surface *surface)
+{
+	char *end;
+
+	surface->width = (unsigned int)strtoul(spec, &end, 10);
+	if (end == spec || *end != 'x')
+		return -1;
+	spec = end + 1;
+
+	surface->height = (unsigned int)strtoul(spec, &end, 10);
+	if (end == spec || *end != ':')
+		return -1;
+	spec = end + 1;
+
+	if (!spec[0] || !spec[1] || !spec[2] || !spec[3] || spec[4] != ':')
+		return -1;
+	surface->fourcc = fourcc_code(spec[0], spec[1], spec[2], spec[3]);
+	spec += 5;
+
+	surface->stride = (unsigned int)strtoul(spec, &end, 10);
+	if (end == spec || *end)
+		return -1;
+
+	return surface->width && surface->height && surface->stride ? 0 : -1;
+}
+
+int smol2d_init(void **backend_cntx, enum smol2d_colourspace cs)
+{
+	const char *fd = getenv("SMOL2D_SURFACE_FD");
+	const char *spec = getenv("SMOL2D_SURFACE");
+	struct smol2d_surface surface = { 0 };
+	char *end;
+
+	if (!backend_cntx)
+		return -1;
+
+	if (!fd && !spec)
+		return init_owned(backend_cntx, cs);
+
+	/* one without the other is a mistake worth hearing about */
+	if (!fd || !spec || parsesurface(spec, &surface)) {
+		printf("smol2d: SMOL2D_SURFACE_FD=<fd> and SMOL2D_SURFACE=<w>x<h>:<fourcc>:<stride> go together\n");
+		return -1;
+	}
+
+	surface.fd = (int)strtol(fd, &end, 10);
+	if (end == fd || *end || surface.fd < 0) {
+		printf("smol2d: SMOL2D_SURFACE_FD is not an fd: %s\n", fd);
+		return -1;
+	}
+
+	return smol2d_init_surfaces(backend_cntx, cs, &surface, 1);
 }
 
 int smol2d_setpalette(void *backend_cntx, const struct smol2d_palette *palette)
@@ -886,9 +1152,10 @@ int smol2d_setpalette(void *backend_cntx, const struct smol2d_palette *palette)
 	/*
 	 * With a 16bpp scan-out buffer the palette is ours to apply in present()
 	 * and the CRTC's CLUT is a gamma ramp over finished colours - loading the
-	 * palette into it would mangle them, so it is left alone.
+	 * palette into it would mangle them, so it is left alone. And a C8
+	 * surface of somebody else's has a CLUT that is theirs to load.
 	 */
-	if (be->scanoutbpp != 8)
+	if (be->scanoutbpp != 8 || !be->owned)
 		return 0;
 
 	return smoldrm_setclut(be->card, be->crtc_id, &clut) ? -1 : 0;
@@ -1346,15 +1613,23 @@ int smol2d_present(void *backend_cntx)
 				       be->bpp);
 	}
 
-	smoldrm_waitforvblank(be->card);
+	/*
+	 * The display's owner flips, and when that is somebody else the frame
+	 * is on the panel as soon as it is in the surface: nothing to wait for
+	 * and nothing to flip. A second surface and a word to the owner that
+	 * it is ready is where double buffering will go.
+	 */
+	if (be->owned) {
+		smoldrm_waitforvblank(be->card);
 
-	if (smoldrm_pageflip(be->card, be->crtc_id, out->buffer.fbid)) {
-		if (smoldrm_attachdumbbuffertocrtc(&out->buffer, be->conn_id,
-						   be->crtc_id, &be->mode))
-			return -1;
+		if (smoldrm_pageflip(be->card, be->crtc_id, out->buffer.fbid)) {
+			if (smoldrm_attachdumbbuffertocrtc(&out->buffer, be->conn_id,
+							   be->crtc_id, &be->mode))
+				return -1;
+		}
 	}
 
-	be->back = (be->back + 1) % NBUFFERS;
+	be->back = (be->back + 1) % be->nscanout;
 	pace(be);
 
 	return 0;
@@ -1362,16 +1637,8 @@ int smol2d_present(void *backend_cntx)
 
 void smol2d_close(void *backend_cntx)
 {
-	struct drm_backend *be = backend_cntx;
-	unsigned int i;
-
-	if (!be)
+	if (!backend_cntx)
 		return;
 
-	ge_close(be);
-	tex_release(be, &be->backbuffer);
-	for (i = 0; i < NBUFFERS; i++)
-		tex_release(be, &be->scanout[i]);
-	smoldrm_close(be->card);
-	free(be);
+	backend_destroy(backend_cntx);
 }

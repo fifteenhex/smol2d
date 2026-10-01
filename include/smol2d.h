@@ -82,8 +82,68 @@ static inline unsigned int smol2d_cs_bpp(enum smol2d_colourspace cs)
 	return 0;
 }
 
-/* Bring up the backend */
+/*
+ * Bring up the backend, owning the display: become DRM master, set the mode,
+ * scan out our own buffers.
+ *
+ * Unless the environment says the display is somebody else's. A process that
+ * owns the display (a daemon composing a UI layer and a video layer, say) can
+ * hand an app one of its buffers instead, and then an unmodified app draws
+ * into that:
+ *
+ *	SMOL2D_SURFACE_FD=<n>			an inherited dma-buf fd
+ *	SMOL2D_SURFACE=<w>x<h>:<fourcc>:<stride>	640x480:RG16:1280
+ *
+ * With both set this is smol2d_init_surfaces() on that surface; the fourcc is
+ * the four characters DRM spells it with (RG16, AR24, C8 with two spaces) and
+ * the stride is in bytes.
+ */
 int smol2d_init(void **backend_cntx, enum smol2d_colourspace cs);
+
+/*
+ * A surface somebody else created and is scanning out: a dma-buf fd, which
+ * stays the caller's to close, and its geometry. fourcc is the DRM format of
+ * the pixels in it, or 0 for the colourspace's own; it has to be one the
+ * colourspace can be presented into, which is its own format, or RG16 for a
+ * C8 session - the palette is applied on the way, as it is for a display
+ * with no C8.
+ */
+struct smol2d_surface {
+	int fd;
+	unsigned int width, height;
+	unsigned int stride;
+	uint32_t fourcc;
+};
+
+/*
+ * Draw into surfaces somebody else owns rather than the display. Nothing of
+ * the display's is touched - no mastering, no mode, no flip, no vblank - and
+ * present() is just the pass that gets the frame into the surface; the owner
+ * leaves it on its plane and the display scans it out as it changes.
+ *
+ * One surface for now, so the frame is single buffered and may tear. The
+ * list is the shape for what comes next: two surfaces, drawn into in turn,
+ * and a way to tell the owner which one is ready - a call set up after init,
+ * so that this does not change.
+ */
+int smol2d_init_surfaces(void **backend_cntx, enum smol2d_colourspace cs,
+			 const struct smol2d_surface *surfaces,
+			 unsigned int nsurfaces);
+
+static inline int smol2d_init_surface(void **backend_cntx,
+				      enum smol2d_colourspace cs, int dmabuf_fd,
+				      unsigned int width, unsigned int height,
+				      unsigned int stride)
+{
+	struct smol2d_surface surface = {
+		.fd = dmabuf_fd,
+		.width = width,
+		.height = height,
+		.stride = stride,
+	};
+
+	return smol2d_init_surfaces(backend_cntx, cs, &surface, 1);
+}
 
 /*
  * For indexed colour modes set the palette. A true colour backend has no use

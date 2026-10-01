@@ -25,6 +25,24 @@ backend is the software paths.
     SMOL2D_NOGE=1             software only, for comparing
     SMOL2D_GE_MIN_PIXELS=n    fills smaller than n pixels stay on the CPU (4096)
 
+## Drawing into somebody else's surface
+
+Only one process can be DRM master. When a daemon owns the display it can
+hand an app one of its buffers instead, and the app draws into that: no
+mastering, no modeset, no flip, `smol2d_present()` is the pass that gets the
+frame into the surface. An app needs no change; the owner sets
+
+    SMOL2D_SURFACE_FD=<n>                     an inherited dma-buf fd
+    SMOL2D_SURFACE=<w>x<h>:<fourcc>:<stride>  e.g. 640x480:RG16:1280
+
+before exec, and `smol2d_init()` takes that route. The surface's fourcc has
+to be what the session can be presented into: RG16 for RGB565 (and for C8,
+palette applied on the way), AR24 or XR24 for ARGB8888, `C8  ` for C8. The
+GE and rotation work as they do when owning the display; the card is still
+opened, without mastering, so textures can live where the engine reaches.
+`smol2d_init_surfaces()` is the same thing from code. Single buffered for
+now, so a frame may tear.
+
 ## Watching a frame get built
 
 The SDL backend can open a second window showing how a frame is drawn: the
