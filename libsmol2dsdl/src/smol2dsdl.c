@@ -15,8 +15,11 @@ struct sdl_tex {
 
 struct sdl_backend {
 	SDL_Window *window;
+	enum smol2d_colourspace cs;
+	SDL_PixelFormat format;
+	unsigned int bpp;
 	struct sdl_tex backbuffer;
-	SDL_Palette *palette;
+	SDL_Palette *palette;		/* C8 only */
 	struct smol2d_rect clip;
 	bool hasclip;
 	const struct smol2d_mask *mask;
@@ -50,11 +53,30 @@ static int fail(void)
 	return -1;
 }
 
-/* Textures share the backbuffer's palette, so blits stay index to index */
-static int textureinit(struct sdl_tex *sdltex, SDL_Palette *palette,
-		       unsigned int width, unsigned int height)
+/*
+ * The same pixels SDL calls them: RGB565 is the packed native endian 5:6:5
+ * word and ARGB8888 the 0xAARRGGBB one, so a raw smol2d pixel is a raw SDL
+ * pixel and keys and fill colours go straight through.
+ */
+static SDL_PixelFormat pixelformat(enum smol2d_colourspace cs)
 {
-	sdltex->surface = SDL_CreateSurface((int)width, (int)height, SDL_PIXELFORMAT_INDEX8);
+	switch (cs) {
+	case SMOL2D_CS_C8:
+		return SDL_PIXELFORMAT_INDEX8;
+	case SMOL2D_CS_RGB565:
+		return SDL_PIXELFORMAT_RGB565;
+	case SMOL2D_CS_ARGB8888:
+		return SDL_PIXELFORMAT_ARGB8888;
+	}
+
+	return SDL_PIXELFORMAT_UNKNOWN;
+}
+
+/* Textures share the backbuffer's palette, so C8 blits stay index to index */
+static int textureinit(const struct sdl_backend *be, struct sdl_tex *sdltex,
+		       SDL_Palette *palette, unsigned int width, unsigned int height)
+{
+	sdltex->surface = SDL_CreateSurface((int)width, (int)height, be->format);
 	if (!sdltex->surface)
 		return fail();
 
@@ -63,6 +85,13 @@ static int textureinit(struct sdl_tex *sdltex, SDL_Palette *palette,
 		sdltex->surface = NULL;
 		return fail();
 	}
+
+	/*
+	 * A blit carries alpha across rather than blending with it, as the
+	 * DRM backend's engine and software paths both do; SDL would blend an
+	 * ARGB surface by default.
+	 */
+	SDL_SetSurfaceBlendMode(sdltex->surface, SDL_BLENDMODE_NONE);
 
 	sdltex->tex.w = width;
 	sdltex->tex.h = height;
@@ -77,8 +106,8 @@ int smol2d_init(void **backend_cntx, enum smol2d_colourspace cs)
 	if (!backend_cntx)
 		return -1;
 
-	if (cs != SMOL2D_CS_C8) {
-		SDL_SetError("only SMOL2D_CS_C8 is implemented");
+	if (pixelformat(cs) == SDL_PIXELFORMAT_UNKNOWN) {
+		SDL_SetError("unknown colourspace %d", (int)cs);
 		return fail();
 	}
 
@@ -92,18 +121,23 @@ int smol2d_init(void **backend_cntx, enum smol2d_colourspace cs)
 	getsize(&width, &height);
 
 	be->start = SDL_GetTicksNS();
+	be->cs = cs;
+	be->format = pixelformat(cs);
+	be->bpp = smol2d_cs_bpp(cs);
 
 	be->window = SDL_CreateWindow("smol2d", width, height, 0);
 	if (!be->window)
 		goto err_free;
 
-	if (textureinit(&be->backbuffer, NULL, (unsigned int)width, (unsigned int)height))
+	if (textureinit(be, &be->backbuffer, NULL, (unsigned int)width, (unsigned int)height))
 		goto err_window;
 	be->backbuffer.builtin = true;
 
-	be->palette = SDL_CreateSurfacePalette(be->backbuffer.surface);
-	if (!be->palette)
-		goto err_surface;
+	if (cs == SMOL2D_CS_C8) {
+		be->palette = SDL_CreateSurfacePalette(be->backbuffer.surface);
+		if (!be->palette)
+			goto err_surface;
+	}
 
 	/* nothing if SMOL2D_SHOW is unset, and it is never fatal */
 	be->show = show_open(be->backbuffer.surface, showpump, be);
@@ -130,6 +164,10 @@ int smol2d_setpalette(void *backend_cntx, const struct smol2d_palette *palette)
 
 	if (!be || !palette)
 		return -1;
+
+	/* nothing in a true colour frame is looked up */
+	if (!be->palette)
+		return 0;
 
 	for (i = 0; i < 256; i++) {
 		colours[i].r = palette->colours[i].r;
@@ -180,7 +218,7 @@ int smol2d_tex_create(void *backend_cntx, struct smol2d_tex **tex,
 	if (!sdltex)
 		return fail();
 
-	if (textureinit(sdltex, be->palette, width, height)) {
+	if (textureinit(be, sdltex, be->palette, width, height)) {
 		SDL_free(sdltex);
 		return -1;
 	}
@@ -208,16 +246,16 @@ int smol2d_tex_load(void *backend_cntx, struct smol2d_tex *tex, const uint8_t *p
 	struct sdl_tex *sdltex = (struct sdl_tex *)tex;
 	unsigned int y;
 
-	if (!sdltex || !pixels)
+	if (!be || !sdltex || !pixels)
 		return -1;
 
 	for (y = 0; y < sdltex->tex.h; y++)
 		SDL_memcpy((uint8_t *)sdltex->surface->pixels + y * sdltex->surface->pitch,
-			   pixels + (size_t)y * sdltex->tex.w, sdltex->tex.w);
+			   pixels + (size_t)y * sdltex->tex.w * be->bpp,
+			   (size_t)sdltex->tex.w * be->bpp);
 
-	if (be)
-		show_call(be->show, sdltex->surface, SHOW_LOAD, 0, 0,
-			  sdltex->tex.w, sdltex->tex.h, 0);
+	show_call(be->show, sdltex->surface, SHOW_LOAD, 0, 0,
+		  sdltex->tex.w, sdltex->tex.h, 0);
 
 	return 0;
 }
@@ -294,9 +332,12 @@ int smol2d_tex_clear(void *backend_cntx, struct smol2d_tex *tex, const struct sm
 	struct sdl_backend *be = backend_cntx;
 	struct sdl_tex *sdltex = (struct sdl_tex *)tex;
 	SDL_Rect rect;
+	uint32_t pixel;
 
 	if (!be || !sdltex || !colour)
 		return -1;
+
+	pixel = smol2d_colour_pixel(be->cs, colour);
 
 	if (be->hasclip) {
 		rect.x = be->clip.x;
@@ -314,36 +355,38 @@ int smol2d_tex_clear(void *backend_cntx, struct smol2d_tex *tex, const struct sm
 		if (!SDL_LockSurface(sdltex->surface))
 			return fail();
 
-		smol2d_c8_fill_masked(sdltex->surface->pixels,
+		smol2d_px_fill_masked(sdltex->surface->pixels,
 				      (unsigned int)sdltex->surface->w,
 				      (unsigned int)sdltex->surface->h,
 				      (unsigned int)sdltex->surface->pitch,
-				      rect.x, rect.y,
+				      be->bpp, rect.x, rect.y,
 				      (unsigned int)rect.w, (unsigned int)rect.h,
-				      colour->indexed.index, be->mask);
+				      pixel, be->mask);
 
 		SDL_UnlockSurface(sdltex->surface);
 		show_call(be->show, sdltex->surface, SHOW_CLEAR, rect.x, rect.y,
-			  (unsigned int)rect.w, (unsigned int)rect.h, colour->indexed.index);
+			  (unsigned int)rect.w, (unsigned int)rect.h, pixel);
 		return 0;
 	}
 
-	if (!SDL_FillSurfaceRect(sdltex->surface, be->hasclip ? &rect : NULL,
-				 colour->indexed.index))
+	if (!SDL_FillSurfaceRect(sdltex->surface, be->hasclip ? &rect : NULL, pixel))
 		return fail();
 
 	show_call(be->show, sdltex->surface, SHOW_CLEAR, rect.x, rect.y,
-		  (unsigned int)rect.w, (unsigned int)rect.h, colour->indexed.index);
+		  (unsigned int)rect.w, (unsigned int)rect.h, pixel);
 	return 0;
 }
 
 int smol2d_tex_setkey(void *backend_cntx, struct smol2d_tex *tex, int key)
 {
+	struct sdl_backend *be = backend_cntx;
 	struct sdl_tex *sdltex = (struct sdl_tex *)tex;
 
-	(void)backend_cntx;
+	if (!be || !sdltex)
+		return -1;
 
-	if (!sdltex || key > 255)
+	/* a key is a pixel, and a pixel has only so many bits */
+	if (key >= 0 && be->bpp < 4 && (unsigned int)key >> (be->bpp * 8))
 		return -1;
 
 	if (!SDL_SetSurfaceColorKey(sdltex->surface, key >= 0, key < 0 ? 0 : (Uint32)key))
@@ -432,6 +475,7 @@ struct pipeline_op {
 	uint8_t *pixels;
 	unsigned int w, h;
 	unsigned int stride;
+	unsigned int bpp;
 	const SDL_Surface *surface;	/* only so show can tell targets apart */
 };
 
@@ -478,6 +522,7 @@ int smol2d_pipeline_create(void *backend_cntx, const struct smol2d_op *ops,
 		p->ready[i].w = (unsigned int)dst->surface->w;
 		p->ready[i].h = (unsigned int)dst->surface->h;
 		p->ready[i].stride = (unsigned int)dst->surface->pitch;
+		p->ready[i].bpp = SDL_BYTESPERPIXEL(dst->surface->format);
 		p->ready[i].surface = dst->surface;
 	}
 
@@ -504,20 +549,27 @@ int smol2d_pipeline_run(void *backend_cntx, struct smol2d_pipeline *pipeline)
 	for (i = 0; i < pipeline->nops; i++) {
 		const struct smol2d_op *op = &pipeline->ops[i];
 		const struct pipeline_op *ready = &pipeline->ready[i];
+		uint32_t pixel;
 
 		if (!op->fill.rect.w || !op->fill.rect.h)
 			continue;
 
-		smol2d_c8_fill_masked(ready->pixels, ready->w, ready->h, ready->stride,
-				      op->fill.rect.x, op->fill.rect.y,
-				      op->fill.rect.w, op->fill.rect.h,
-				      op->fill.colour.indexed.index, NULL);
+		pixel = smol2d_colour_pixel(be->cs, &op->fill.colour);
+
+		if (ready->bpp == 1)
+			smol2d_c8_fill_masked(ready->pixels, ready->w, ready->h, ready->stride,
+					      op->fill.rect.x, op->fill.rect.y,
+					      op->fill.rect.w, op->fill.rect.h,
+					      (uint8_t)pixel, NULL);
+		else
+			smol2d_px_fill_masked(ready->pixels, ready->w, ready->h, ready->stride,
+					      ready->bpp, op->fill.rect.x, op->fill.rect.y,
+					      op->fill.rect.w, op->fill.rect.h, pixel, NULL);
 
 		if (be->show)
 			show_call(be->show, ready->surface, SHOW_FILL,
 				  op->fill.rect.x, op->fill.rect.y,
-				  op->fill.rect.w, op->fill.rect.h,
-				  op->fill.colour.indexed.index);
+				  op->fill.rect.w, op->fill.rect.h, pixel);
 	}
 
 	return 0;

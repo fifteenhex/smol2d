@@ -228,9 +228,10 @@ static void outline(SDL_Surface *into, const SDL_Rect *r, Uint32 colour)
  * worth of drawing reads as itself. Blits are outlined instead of filled,
  * since what matters there is where the thing landed, not what it looks like.
  */
-static void traced(struct show *s, const SDL_Rect *r, enum show_kind kind, uint8_t index)
+static void traced(struct show *s, const SDL_Rect *r, enum show_kind kind, uint32_t pixel)
 {
-	const SDL_Palette *palette;
+	const SDL_PixelFormatDetails *details;
+	Uint8 red, green, blue;
 
 	if (kind == SHOW_BLIT || kind == SHOW_LOAD) {
 		outline(s->trace, r, kind == SHOW_BLIT ?
@@ -239,15 +240,15 @@ static void traced(struct show *s, const SDL_Rect *r, enum show_kind kind, uint8
 		return;
 	}
 
-	palette = SDL_GetSurfacePalette(s->target);
-	if (palette && index < palette->ncolors) {
-		const SDL_Color *c = &palette->colors[index];
-
-		SDL_FillSurfaceRect(s->trace, r, SDL_MapSurfaceRGB(s->trace, c->r, c->g, c->b));
+	/* the pixel as the target shows it: through its palette, or as it is */
+	details = SDL_GetPixelFormatDetails(s->target->format);
+	if (!details) {
+		SDL_FillSurfaceRect(s->trace, r, SDL_MapSurfaceRGB(s->trace, 0xff, 0xff, 0xff));
 		return;
 	}
 
-	SDL_FillSurfaceRect(s->trace, r, SDL_MapSurfaceRGB(s->trace, 0xff, 0xff, 0xff));
+	SDL_GetRGB(pixel, details, SDL_GetSurfacePalette(s->target), &red, &green, &blue);
+	SDL_FillSurfaceRect(s->trace, r, SDL_MapSurfaceRGB(s->trace, red, green, blue));
 }
 
 static void upload(struct show *s)
@@ -369,7 +370,7 @@ static void stop(struct show *s, bool stopping)
 }
 
 void show_call(struct show *s, const SDL_Surface *dst, enum show_kind kind,
-	       int x, int y, unsigned int w, unsigned int h, uint8_t index)
+	       int x, int y, unsigned int w, unsigned int h, uint32_t pixel)
 {
 	SDL_Rect r = { x, y, (int)w, (int)h };
 
@@ -384,7 +385,7 @@ void show_call(struct show *s, const SDL_Surface *dst, enum show_kind kind,
 		s->covered += (unsigned long)r.w * (unsigned long)r.h;
 
 		SDL_BlitSurface(s->target, &r, s->frame, &r);
-		traced(s, &r, kind, index);
+		traced(s, &r, kind, pixel);
 
 		s->last = r;
 		s->haslast = true;

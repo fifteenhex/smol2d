@@ -34,8 +34,9 @@ enum show_kind {
 struct show *show_open(SDL_Surface *target, bool (*pump)(void *cntx), void *cntx);
 void show_close(struct show *show);
 
+/* pixel is the raw pixel put down, in the target's format; 0 for a blit */
 void show_call(struct show *show, const SDL_Surface *dst, enum show_kind kind,
-	       int x, int y, unsigned int w, unsigned int h, uint8_t index);
+	       int x, int y, unsigned int w, unsigned int h, uint32_t pixel);
 void show_present(struct show *show);
 
 /* True if the event was for show and the app should not hear about it */
