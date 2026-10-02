@@ -16,6 +16,7 @@
 
 #include <smoldrm.h>
 #include <drm/drm_fourcc.h>
+#include <linux/dma-buf.h>
 
 #include <smol2d.h>
 
@@ -915,6 +916,26 @@ static int surface_import(struct drm_backend *be, struct drm_tex *t,
 	return 0;
 }
 
+/*
+ * Bracket a CPU write into somebody else's surface. An imported dma-buf is
+ * mapped cached, and the display reads DRAM: without this the pixels sit in
+ * the cache, the program reads them back and sees them, and the panel keeps
+ * showing what was there before. The engine never has this problem - it is
+ * a device writing DRAM - which is exactly why it goes unnoticed until the
+ * engine is not there. A dumb buffer of our own is write-combining and needs
+ * nothing. The ioctl is a cache hint and not permission: an exporter without
+ * it is carried on from.
+ */
+static void surface_sync(const struct drm_tex *t, uint64_t flags)
+{
+	struct dma_buf_sync sync = { .flags = flags };
+
+	if (t->dmabuf < 0)
+		return;
+
+	ioctl(t->dmabuf, DMA_BUF_IOCTL_SYNC, &sync);
+}
+
 static void backend_destroy(struct drm_backend *be)
 {
 	unsigned int i;
@@ -1606,6 +1627,8 @@ int smol2d_present(void *backend_cntx)
 	frame = &be->backbuffer;
 
 	if (be->cs == SMOL2D_CS_C8) {
+		surface_sync(out, DMA_BUF_SYNC_START | DMA_BUF_SYNC_WRITE);
+
 		if (be->scanoutbpp == 8 && !be->rot180)
 			smol2d_c8_copy(out->pixels, out->stride, frame->pixels,
 				       frame->tex.w, frame->tex.h);
@@ -1617,7 +1640,9 @@ int smol2d_present(void *backend_cntx)
 			smol2d_c8_copy_lut16(out->pixels, out->stride,
 					     frame->pixels, frame->tex.w,
 					     frame->tex.h, be->lut16, be->rot180);
+		surface_sync(out, DMA_BUF_SYNC_END | DMA_BUF_SYNC_WRITE);
 	} else if (!ge_reaches(be, frame, out) || ge_present(be, out, be->back)) {
+		surface_sync(out, DMA_BUF_SYNC_START | DMA_BUF_SYNC_WRITE);
 		if (be->rot180)
 			smol2d_px_copy_rot180(out->pixels, out->stride,
 					      frame->pixels, frame->stride,
@@ -1626,6 +1651,7 @@ int smol2d_present(void *backend_cntx)
 			smol2d_px_copy(out->pixels, out->stride, frame->pixels,
 				       frame->stride, frame->tex.w, frame->tex.h,
 				       be->bpp);
+		surface_sync(out, DMA_BUF_SYNC_END | DMA_BUF_SYNC_WRITE);
 	}
 
 	/*

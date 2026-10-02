@@ -168,6 +168,13 @@ struct smol2d_surface {
  * present() is just the pass that gets the frame into the surface; the owner
  * leaves it on its plane and the display scans it out as it changes.
  *
+ * A surface handed over like this is mapped cached, and the display reads
+ * DRAM, so a backend writing it with the CPU brackets the writes with
+ * DMA_BUF_IOCTL_SYNC (START and END, WRITE) or the pixels sit in the cache
+ * and the panel keeps the old frame - while the program reads its own
+ * pixels back and sees them. A 2D engine writing it has no such problem,
+ * which is how the mistake hides until the engine is not there.
+ *
  * One surface for now, so the frame is single buffered and may tear. The
  * list is the shape for what comes next: two surfaces, drawn into in turn,
  * and a way to tell the owner which one is ready - a call set up after init,
