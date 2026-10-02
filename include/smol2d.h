@@ -464,6 +464,36 @@ static inline void smol2d_c8_copy_lut16(void *dst, unsigned int dstpitch,
 	}
 }
 
+/*
+ * The same out to a 32bpp scan-out buffer. A surface with an alpha channel is
+ * the usual reason to be here: miyoodaemon hands out an ARGB8888 layer when
+ * something underneath it has to show through, and a program drawing indexed
+ * colour - a 1996 software renderer, say - still has to land in it.
+ */
+static inline void smol2d_c8_copy_lut32(void *dst, unsigned int dstpitch,
+					const uint8_t *src, unsigned int w,
+					unsigned int h, const uint32_t *lut,
+					int rot180)
+{
+	unsigned int row, col;
+
+	for (row = 0; row < h; row++) {
+		uint32_t *d = (uint32_t *)((uint8_t *)dst + (size_t)row * dstpitch);
+
+		if (rot180) {
+			const uint8_t *s = src + (size_t)(h - 1 - row) * w + w;
+
+			for (col = 0; col < w; col++)
+				*d++ = lut[*--s];
+		} else {
+			const uint8_t *s = src + (size_t)row * w;
+
+			for (col = 0; col < w; col++)
+				*d++ = lut[*s++];
+		}
+	}
+}
+
 /* 8 bits a channel down to RGB565, which is what the lookup table holds */
 static inline uint16_t smol2d_rgb565(uint8_t r, uint8_t g, uint8_t b)
 {

@@ -83,6 +83,7 @@ struct drm_backend {
 	 */
 	uint8_t scanoutbpp;
 	uint16_t lut16[256];
+	uint32_t lut32[256];
 	bool rot180;
 	struct drm_tex backbuffer;
 	struct smol2d_rect clip;
@@ -774,7 +775,13 @@ static uint8_t surfacebpp(enum smol2d_colourspace cs, uint32_t fourcc)
 		return cs == SMOL2D_CS_C8 || cs == SMOL2D_CS_RGB565 ? 16 : 0;
 	case DRM_FORMAT_ARGB8888:
 	case DRM_FORMAT_XRGB8888:
-		return cs == SMOL2D_CS_ARGB8888 ? 32 : 0;
+		/*
+		 * C8 here too, opaque, the palette applied on the way out as it
+		 * is for RG16: the layer a program is handed has an alpha
+		 * channel when something below it has to show through, and that
+		 * is not a reason an indexed program cannot draw into it.
+		 */
+		return cs == SMOL2D_CS_ARGB8888 || cs == SMOL2D_CS_C8 ? 32 : 0;
 	case DRM_FORMAT_ARGB4444:
 		return cs == SMOL2D_CS_ARGB4444 ? 16 : 0;
 	case DRM_FORMAT_ARGB1555:
@@ -1183,6 +1190,7 @@ int smol2d_setpalette(void *backend_cntx, const struct smol2d_palette *palette)
 
 		smoldrm_clut_setentry(&clut, (uint8_t)i, c->r, c->g, c->b);
 		be->lut16[i] = smol2d_rgb565(c->r, c->g, c->b);
+		be->lut32[i] = smol2d_argb8888(0xff, c->r, c->g, c->b);
 	}
 
 	/*
@@ -1636,6 +1644,10 @@ int smol2d_present(void *backend_cntx)
 			smol2d_c8_copy_rot180(out->pixels, out->stride,
 					      frame->pixels, frame->tex.w,
 					      frame->tex.h);
+		else if (be->scanoutbpp == 32)
+			smol2d_c8_copy_lut32(out->pixels, out->stride,
+					     frame->pixels, frame->tex.w,
+					     frame->tex.h, be->lut32, be->rot180);
 		else
 			smol2d_c8_copy_lut16(out->pixels, out->stride,
 					     frame->pixels, frame->tex.w,
