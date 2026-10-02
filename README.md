@@ -8,10 +8,18 @@
 
 ## Colourspaces
 
-A session is one of `SMOL2D_CS_C8` (indexed, a palette), `SMOL2D_CS_RGB565`
-or `SMOL2D_CS_ARGB8888` throughout: the backbuffer, every texture, the pixels
-given to `smol2d_tex_load()` and the key given to `smol2d_tex_setkey()` are all
-in it. See the top of `include/smol2d.h` for what a pixel is in each.
+A session is one of `SMOL2D_CS_C8` (indexed, a palette), `SMOL2D_CS_RGB565`,
+`SMOL2D_CS_ARGB8888`, `SMOL2D_CS_ARGB4444` or `SMOL2D_CS_ARGB1555` throughout:
+the backbuffer, every texture, the pixels given to `smol2d_tex_load()` and the
+key given to `smol2d_tex_setkey()` are all in it. See the top of
+`include/smol2d.h` for what a pixel is in each.
+
+The colourspaces with alpha are for a layer the display composes over
+something else - a menu over a game. A `struct smol2d_colour` is opaque
+unless its `transparency` says otherwise (`SMOL2D_COLOUR_NONE` is nothing at
+all, `smol2d_colour_argb()` takes an alpha), so clearing an overlay to
+see-through is `smol2d_tex_clear(be, backbuffer, &none)`. Blits carry alpha
+across rather than blending with it; the display does the composing.
 
 ## The DRM backend on a SigmaStar
 
@@ -37,7 +45,8 @@ frame into the surface. An app needs no change; the owner sets
 
 before exec, and `smol2d_init()` takes that route. The surface's fourcc has
 to be what the session can be presented into: RG16 for RGB565 (and for C8,
-palette applied on the way), AR24 or XR24 for ARGB8888, `C8  ` for C8. The
+palette applied on the way), AR24 or XR24 for ARGB8888, AR12 for ARGB4444,
+AR15 for ARGB1555, `C8  ` for C8. The
 GE and rotation work as they do when owning the display; the card is still
 opened, without mastering, so textures can live where the engine reaches.
 `smol2d_init_surfaces()` is the same thing from code. Single buffered for

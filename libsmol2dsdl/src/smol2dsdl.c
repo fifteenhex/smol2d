@@ -67,6 +67,10 @@ static SDL_PixelFormat pixelformat(enum smol2d_colourspace cs)
 		return SDL_PIXELFORMAT_RGB565;
 	case SMOL2D_CS_ARGB8888:
 		return SDL_PIXELFORMAT_ARGB8888;
+	case SMOL2D_CS_ARGB4444:
+		return SDL_PIXELFORMAT_ARGB4444;
+	case SMOL2D_CS_ARGB1555:
+		return SDL_PIXELFORMAT_ARGB1555;
 	}
 
 	return SDL_PIXELFORMAT_UNKNOWN;

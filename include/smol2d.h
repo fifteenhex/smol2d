@@ -23,12 +23,38 @@ struct smol2d_colour_indexed {
 	uint8_t index;
 };
 
+/*
+ * A colour to fill with. transparency is how much of the colour is not there:
+ * 0, which is what a colour left as { .chunky = { ... } } has, is opaque, and
+ * SMOL2D_TRANSPARENT is nothing at all - the clear a layer that is composed
+ * over something else wants most. It is spelt as transparency rather than
+ * alpha so that opaque is the zero every existing colour already has. Only
+ * the colourspaces with alpha in them keep it; the others are opaque whatever
+ * it says. smol2d_colour_argb() makes one from the usual alpha.
+ */
 struct smol2d_colour {
 	union {
 		struct smol2d_colour_chunky chunky;
 		struct smol2d_colour_indexed indexed;
 	};
+	uint8_t transparency;
 };
+
+#define SMOL2D_TRANSPARENT	255
+
+/* Nothing at all, for clearing an overlay to */
+#define SMOL2D_COLOUR_NONE	{ .transparency = SMOL2D_TRANSPARENT }
+
+static inline struct smol2d_colour smol2d_colour_argb(uint8_t a, uint8_t r,
+						      uint8_t g, uint8_t b)
+{
+	struct smol2d_colour colour = {
+		.chunky = { .r = r, .g = g, .b = b },
+		.transparency = (uint8_t)(255 - a),
+	};
+
+	return colour;
+}
 
 struct smol2d_palette {
 	struct smol2d_colour_chunky colours[256];
@@ -55,9 +81,17 @@ struct smol2d_drawlist {
  * every texture, the pixels handed to smol2d_tex_load() and the key given to
  * smol2d_tex_setkey(). A colour is given as a struct smol2d_colour and the
  * backend turns it into a pixel: indexed.index for C8, chunky.r/g/b for the
- * true colour spaces, and a true colour fill is always opaque - alpha only
- * comes in through loaded pixel data, and a blit carries it across unchanged
- * rather than blending with it.
+ * true colour spaces, with transparency where the space has alpha to put it
+ * in and opaque where it has not.
+ *
+ * Alpha is carried, never blended. A blit copies the source's alpha into the
+ * destination as it is, over whatever was there; nothing in smol2d composes
+ * one thing over another. What alpha is for is the display, which composes
+ * the layer it scans out over the layers below it - an overlay of a menu
+ * over a game is a layer in an alpha colourspace, cleared to nothing where
+ * the game shows through. So a blit of a half transparent sprite onto an
+ * opaque backbuffer leaves a half transparent hole, and that is the right
+ * thing for a layer: it is the hole that the display sees through.
  */
 enum smol2d_colourspace {
 	/* 8bit indexed colour, one byte a pixel */
@@ -66,6 +100,10 @@ enum smol2d_colourspace {
 	SMOL2D_CS_RGB565,
 	/* 32bpp, a native endian uint32_t of 0xAARRGGBB */
 	SMOL2D_CS_ARGB8888,
+	/* 16bpp, a native endian uint16_t of 0xARGB, four bits each */
+	SMOL2D_CS_ARGB4444,
+	/* 16bpp, a native endian uint16_t of alpha in bit 15 then 5:5:5 */
+	SMOL2D_CS_ARGB1555,
 };
 
 static inline unsigned int smol2d_cs_bpp(enum smol2d_colourspace cs)
@@ -74,12 +112,21 @@ static inline unsigned int smol2d_cs_bpp(enum smol2d_colourspace cs)
 	case SMOL2D_CS_C8:
 		return 1;
 	case SMOL2D_CS_RGB565:
+	case SMOL2D_CS_ARGB4444:
+	case SMOL2D_CS_ARGB1555:
 		return 2;
 	case SMOL2D_CS_ARGB8888:
 		return 4;
 	}
 
 	return 0;
+}
+
+/* Whether a pixel of the colourspace has alpha in it */
+static inline int smol2d_cs_hasalpha(enum smol2d_colourspace cs)
+{
+	return cs == SMOL2D_CS_ARGB8888 || cs == SMOL2D_CS_ARGB4444 ||
+	       cs == SMOL2D_CS_ARGB1555;
 }
 
 /*
@@ -179,10 +226,12 @@ int smol2d_tex_clear(void *backend_cntx, struct smol2d_tex *tex, const struct sm
 
 /*
  * Pixels of a texture that a blit leaves out, or -1 for none. The key is a
- * raw pixel in the session's colourspace - an index, an RGB565 word, or
- * 0xAARRGGBB - compared exactly, and it has to fit in a non-negative int, so
- * an ARGB8888 key has alpha below 0x80. 0 is the usual one there: it is what
- * a transparent pixel in loaded data looks like.
+ * raw pixel in the session's colourspace - an index, an RGB565 word, a 16 bit
+ * ARGB word, or 0xAARRGGBB - compared exactly, and it has to fit in a
+ * non-negative int, so an ARGB8888 key has alpha below 0x80. 0 is the usual
+ * one there: it is what a transparent pixel in loaded data looks like. A key
+ * is the only way a blit leaves pixels out; a transparent pixel without a key
+ * is copied, transparency and all.
  */
 int smol2d_tex_setkey(void *backend_cntx, struct smol2d_tex *tex, int key);
 
@@ -419,10 +468,28 @@ static inline uint32_t smol2d_argb8888(uint8_t a, uint8_t r, uint8_t g, uint8_t 
 	return ((uint32_t)a << 24) | ((uint32_t)r << 16) | ((uint32_t)g << 8) | b;
 }
 
-/* A colour as the pixel it is in a colourspace; a true colour fill is opaque */
+/*
+ * The 16 bit ARGB words: the top bits of each channel, cut rather than
+ * rounded, which is what the lookup from a loaded 8 bit image would do too.
+ */
+static inline uint16_t smol2d_argb4444(uint8_t a, uint8_t r, uint8_t g, uint8_t b)
+{
+	return (uint16_t)(((a & 0xf0) << 8) | ((r & 0xf0) << 4) | (g & 0xf0) |
+			  (b >> 4));
+}
+
+static inline uint16_t smol2d_argb1555(uint8_t a, uint8_t r, uint8_t g, uint8_t b)
+{
+	return (uint16_t)(((a & 0x80) << 8) | ((r & 0xf8) << 7) | ((g & 0xf8) << 2) |
+			  (b >> 3));
+}
+
+/* A colour as the pixel it is in a colourspace */
 static inline uint32_t smol2d_colour_pixel(enum smol2d_colourspace cs,
 					   const struct smol2d_colour *colour)
 {
+	uint8_t a = (uint8_t)(255 - colour->transparency);
+
 	switch (cs) {
 	case SMOL2D_CS_C8:
 		return colour->indexed.index;
@@ -430,7 +497,13 @@ static inline uint32_t smol2d_colour_pixel(enum smol2d_colourspace cs,
 		return smol2d_rgb565(colour->chunky.r, colour->chunky.g,
 				     colour->chunky.b);
 	case SMOL2D_CS_ARGB8888:
-		return smol2d_argb8888(0xff, colour->chunky.r, colour->chunky.g,
+		return smol2d_argb8888(a, colour->chunky.r, colour->chunky.g,
+				       colour->chunky.b);
+	case SMOL2D_CS_ARGB4444:
+		return smol2d_argb4444(a, colour->chunky.r, colour->chunky.g,
+				       colour->chunky.b);
+	case SMOL2D_CS_ARGB1555:
+		return smol2d_argb1555(a, colour->chunky.r, colour->chunky.g,
 				       colour->chunky.b);
 	}
 

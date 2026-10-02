@@ -102,6 +102,8 @@ struct drm_backend {
 #endif
 };
 
+static uint32_t csfourcc(enum smol2d_colourspace cs);
+
 static int findoutput(int card, struct drm_mode_card_res *res,
 		      uint32_t *conn_id, uint32_t *crtc_id,
 		      struct drm_mode_modeinfo *mode)
@@ -297,17 +299,10 @@ static const char *ge_open(struct drm_backend *be)
 {
 	unsigned int i;
 
-	switch (be->cs) {
-	case SMOL2D_CS_RGB565:
-		be->fourcc = DRM_FORMAT_RGB565;
-		break;
-	case SMOL2D_CS_ARGB8888:
-		be->fourcc = DRM_FORMAT_ARGB8888;
-		break;
-	default:
-		/* the engine speaks RGB only; there is no C8 in it */
+	/* the engine speaks RGB only; there is no C8 in it */
+	if (be->cs == SMOL2D_CS_C8)
 		return "not a GE colourspace";
-	}
+	be->fourcc = csfourcc(be->cs);
 
 	if (getenv("SMOL2D_NOGE"))
 		return "SMOL2D_NOGE is set";
@@ -379,6 +374,7 @@ static void ge_replay(const struct drm_backend *be, const struct ge_batch *batch
 			struct smol2d_colour colour = {
 				.chunky = { .r = (uint8_t)c->r, .g = (uint8_t)c->g,
 					    .b = (uint8_t)c->b },
+				.transparency = (uint8_t)(255 - c->a),
 			};
 
 			sw_fill(be, batch->dst, (int)op->rectfill.x0,
@@ -448,8 +444,14 @@ static void ge_fill(struct drm_backend *be, struct ge_batch *batch,
 {
 	struct mstar_ge_opdata *op = ge_batch_add(be, batch, NULL, dst);
 
-	/* corners are inclusive, and a true colour fill is opaque */
-	libge_filljob_fillrect(op, x, y, x + w - 1, y + h - 1, 0xff,
+	/*
+	 * Corners are inclusive. The alpha is written into the destination as
+	 * the fill colour's own, where the format has room for it: the engine
+	 * is not blending a fill, it is putting the pixel down, which for an
+	 * overlay cleared to nothing is the whole point.
+	 */
+	libge_filljob_fillrect(op, x, y, x + w - 1, y + h - 1,
+			       255 - colour->transparency,
 			       colour->chunky.r, colour->chunky.g,
 			       colour->chunky.b);
 }
@@ -715,15 +717,82 @@ static int tex_init(struct drm_backend *be, struct drm_tex *t,
 	return 0;
 }
 
+/* The fourcc as DRM spells it, for a message */
+#define FOURCC_ARGS(_f) (char)((_f) & 0xff), (char)(((_f) >> 8) & 0xff), \
+			(char)(((_f) >> 16) & 0xff), (char)(((_f) >> 24) & 0xff)
+
+static const char *csname(enum smol2d_colourspace cs)
+{
+	switch (cs) {
+	case SMOL2D_CS_C8:
+		return "C8";
+	case SMOL2D_CS_RGB565:
+		return "RGB565";
+	case SMOL2D_CS_ARGB8888:
+		return "ARGB8888";
+	case SMOL2D_CS_ARGB4444:
+		return "ARGB4444";
+	case SMOL2D_CS_ARGB1555:
+		return "ARGB1555";
+	}
+
+	return "?";
+}
+
+static uint32_t csfourcc(enum smol2d_colourspace cs)
+{
+	switch (cs) {
+	case SMOL2D_CS_C8:
+		return DRM_FORMAT_C8;
+	case SMOL2D_CS_RGB565:
+		return DRM_FORMAT_RGB565;
+	case SMOL2D_CS_ARGB8888:
+		return DRM_FORMAT_ARGB8888;
+	case SMOL2D_CS_ARGB4444:
+		return DRM_FORMAT_ARGB4444;
+	case SMOL2D_CS_ARGB1555:
+		return DRM_FORMAT_ARGB1555;
+	}
+
+	return 0;
+}
+
 /*
- * A scan-out buffer: a dumb buffer with a framebuffer on it. depth is what
- * ADDFB makes of bpp, and for 32 bits it has to be 32 for ARGB8888 - the
- * SigmaStar GOP has no XRGB8888, which is what depth 24 would ask for.
+ * What present() can turn a session into: its own format, or RG16 for C8 with
+ * the palette applied on the way, exactly as for a display that has no C8.
+ * XR24 is taken for ARGB8888 too: a fill is opaque unless asked otherwise
+ * and a blit carries alpha across, so what lands in the unused byte is 0xff
+ * or the app's own. Returns the surface's bits a pixel, 0 for a mismatch.
+ */
+static uint8_t surfacebpp(enum smol2d_colourspace cs, uint32_t fourcc)
+{
+	switch (fourcc) {
+	case DRM_FORMAT_C8:
+		return cs == SMOL2D_CS_C8 ? 8 : 0;
+	case DRM_FORMAT_RGB565:
+		return cs == SMOL2D_CS_C8 || cs == SMOL2D_CS_RGB565 ? 16 : 0;
+	case DRM_FORMAT_ARGB8888:
+	case DRM_FORMAT_XRGB8888:
+		return cs == SMOL2D_CS_ARGB8888 ? 32 : 0;
+	case DRM_FORMAT_ARGB4444:
+		return cs == SMOL2D_CS_ARGB4444 ? 16 : 0;
+	case DRM_FORMAT_ARGB1555:
+		return cs == SMOL2D_CS_ARGB1555 ? 16 : 0;
+	}
+
+	return 0;
+}
+
+/*
+ * A scan-out buffer: a dumb buffer with a framebuffer on it, added by fourcc
+ * since the legacy bpp and depth pair has no spelling for a 16 bit format
+ * with alpha in it, and depth 24 at 32 bits would be XRGB8888, which the
+ * SigmaStar GOP does not have.
  */
 static int scanout_init(struct drm_backend *be, struct drm_tex *t,
-			uint8_t bpp, uint32_t depth)
+			uint8_t bpp, uint32_t fourcc)
 {
-	struct drm_mode_fb_cmd fbcmd = { 0 };
+	struct drm_mode_fb_cmd2 fbcmd = { 0 };
 
 	tex_reset(t, be->mode.hdisplay, be->mode.vdisplay);
 	t->builtin = true;
@@ -734,12 +803,11 @@ static int scanout_init(struct drm_backend *be, struct drm_tex *t,
 
 	fbcmd.width = t->buffer.dmcb.width;
 	fbcmd.height = t->buffer.dmcb.height;
-	fbcmd.pitch = t->buffer.dmcb.pitch;
-	fbcmd.bpp = bpp;
-	fbcmd.depth = depth;
-	fbcmd.handle = t->buffer.dmcb.handle;
+	fbcmd.pixel_format = fourcc;
+	fbcmd.handles[0] = t->buffer.dmcb.handle;
+	fbcmd.pitches[0] = t->buffer.dmcb.pitch;
 
-	if (ioctl(be->card, DRM_IOCTL_MODE_ADDFB, &fbcmd))
+	if (ioctl(be->card, DRM_IOCTL_MODE_ADDFB2, &fbcmd))
 		goto err;
 	t->buffer.fbid = fbcmd.fb_id;
 
@@ -764,7 +832,10 @@ err:
 
 static int scanout_create(struct drm_backend *be)
 {
+	uint32_t fourcc = csfourcc(be->cs);
 	unsigned int i;
+
+	be->scanoutbpp = (uint8_t)(be->bpp * 8);
 
 	if (be->cs == SMOL2D_CS_C8) {
 		/*
@@ -776,77 +847,21 @@ static int scanout_create(struct drm_backend *be)
 		 * buffer and then kept to, so the two buffers can never end up
 		 * different formats.
 		 */
-		be->scanoutbpp = 8;
-		if (scanout_init(be, &be->scanout[0], 8, 8)) {
-			if (scanout_init(be, &be->scanout[0], 16, 16))
-				return -1;
-
+		if (scanout_init(be, &be->scanout[0], 8, DRM_FORMAT_C8)) {
+			fourcc = DRM_FORMAT_RGB565;
 			be->scanoutbpp = 16;
+			if (scanout_init(be, &be->scanout[0], 16, fourcc))
+				return -1;
 		}
-	} else {
-		be->scanoutbpp = (uint8_t)(be->bpp * 8);
-		if (scanout_init(be, &be->scanout[0], be->scanoutbpp, be->scanoutbpp))
-			return -1;
+	} else if (scanout_init(be, &be->scanout[0], be->scanoutbpp, fourcc)) {
+		return -1;
 	}
 
 	be->nscanout = 1;
 	for (i = 1; i < NBUFFERS; i++) {
-		if (scanout_init(be, &be->scanout[i], be->scanoutbpp, be->scanoutbpp))
+		if (scanout_init(be, &be->scanout[i], be->scanoutbpp, fourcc))
 			return -1;
 		be->nscanout++;
-	}
-
-	return 0;
-}
-
-/* The fourcc as DRM spells it, for a message */
-#define FOURCC_ARGS(_f) (char)((_f) & 0xff), (char)(((_f) >> 8) & 0xff), \
-			(char)(((_f) >> 16) & 0xff), (char)(((_f) >> 24) & 0xff)
-
-/*
- * What present() can turn a session into: its own format, or RG16 for C8 with
- * the palette applied on the way, exactly as for a display that has no C8.
- * XR24 is taken for ARGB8888 too: a fill is opaque and a blit carries alpha
- * across, so what lands in the unused byte is 0xff or the app's own.
- */
-static uint8_t surfacebpp(enum smol2d_colourspace cs, uint32_t fourcc)
-{
-	switch (fourcc) {
-	case DRM_FORMAT_C8:
-		return cs == SMOL2D_CS_C8 ? 8 : 0;
-	case DRM_FORMAT_RGB565:
-		return cs == SMOL2D_CS_C8 || cs == SMOL2D_CS_RGB565 ? 16 : 0;
-	case DRM_FORMAT_ARGB8888:
-	case DRM_FORMAT_XRGB8888:
-		return cs == SMOL2D_CS_ARGB8888 ? 32 : 0;
-	}
-
-	return 0;
-}
-
-static const char *csname(enum smol2d_colourspace cs)
-{
-	switch (cs) {
-	case SMOL2D_CS_C8:
-		return "C8";
-	case SMOL2D_CS_RGB565:
-		return "RGB565";
-	case SMOL2D_CS_ARGB8888:
-		return "ARGB8888";
-	}
-
-	return "?";
-}
-
-static uint32_t csfourcc(enum smol2d_colourspace cs)
-{
-	switch (cs) {
-	case SMOL2D_CS_C8:
-		return DRM_FORMAT_C8;
-	case SMOL2D_CS_RGB565:
-		return DRM_FORMAT_RGB565;
-	case SMOL2D_CS_ARGB8888:
-		return DRM_FORMAT_ARGB8888;
 	}
 
 	return 0;
