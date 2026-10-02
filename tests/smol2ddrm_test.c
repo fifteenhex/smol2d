@@ -73,20 +73,40 @@ static void maketex(uint8_t *pixels, unsigned int bpp, uint32_t value)
 
 /*
  * The frame every case draws, both through the backend and by hand: a clear,
- * a fill through a pipeline, a keyed sprite hanging off the corner. Returns
- * the backbuffer sized frame as the helpers make it.
+ * a fill through a pipeline, a keyed sprite hanging off the corner. In a
+ * colourspace with alpha the clear is to nothing and the bar is half there,
+ * as an overlay's would be; the sprite is opaque and the key still 0.
  */
 static const struct smol2d_colour sky = { .chunky = { .r = 0x10, .g = 0x20, .b = 0x50 } };
 static const struct smol2d_colour bar = { .chunky = { .r = 0xf0, .g = 0xc0, .b = 0x20 } };
 static const struct smol2d_colour dot = { .chunky = { .r = 0xff, .g = 0xff, .b = 0xff } };
+static const struct smol2d_colour none = SMOL2D_COLOUR_NONE;
+static const struct smol2d_colour halfbar = {
+	.chunky = { .r = 0xf0, .g = 0xc0, .b = 0x20 },
+	.transparency = 0x7f,
+};
 static const struct smol2d_colour isky = { .indexed = { .index = 1 } };
 static const struct smol2d_colour ibar = { .indexed = { .index = 2 } };
 static const struct smol2d_colour idot = { .indexed = { .index = 3 } };
 
+static const struct smol2d_colour *skyfor(enum smol2d_colourspace cs)
+{
+	if (cs == SMOL2D_CS_C8)
+		return &isky;
+	return smol2d_cs_hasalpha(cs) ? &none : &sky;
+}
+
+static const struct smol2d_colour *barfor(enum smol2d_colourspace cs)
+{
+	if (cs == SMOL2D_CS_C8)
+		return &ibar;
+	return smol2d_cs_hasalpha(cs) ? &halfbar : &bar;
+}
+
 static int drawframe(void *be, enum smol2d_colourspace cs)
 {
-	const struct smol2d_colour *csky = cs == SMOL2D_CS_C8 ? &isky : &sky;
-	const struct smol2d_colour *cbar = cs == SMOL2D_CS_C8 ? &ibar : &bar;
+	const struct smol2d_colour *csky = skyfor(cs);
+	const struct smol2d_colour *cbar = barfor(cs);
 	const struct smol2d_colour *cdot = cs == SMOL2D_CS_C8 ? &idot : &dot;
 	struct smol2d_tex *backbuffer = smol2d_getbackbuffer(be);
 	struct smol2d_tex *tex;
@@ -137,13 +157,28 @@ static int drawframe(void *be, enum smol2d_colourspace cs)
 
 static void handframe(uint8_t *frame, enum smol2d_colourspace cs)
 {
-	const struct smol2d_colour *csky = cs == SMOL2D_CS_C8 ? &isky : &sky;
-	const struct smol2d_colour *cbar = cs == SMOL2D_CS_C8 ? &ibar : &bar;
+	const struct smol2d_colour *csky = skyfor(cs);
+	const struct smol2d_colour *cbar = barfor(cs);
 	const struct smol2d_colour *cdot = cs == SMOL2D_CS_C8 ? &idot : &dot;
 	unsigned int bpp = smol2d_cs_bpp(cs);
 	uint8_t pixels[TEX * TEX * 4];
 
 	maketex(pixels, bpp, smol2d_colour_pixel(cs, cdot));
+
+	/*
+	 * What an overlay's frame has to come out as: the clear left alpha 0
+	 * everywhere, the bar is half there, the sprite is opaque. These are
+	 * the values and not just the same calls twice.
+	 */
+	if (cs == SMOL2D_CS_ARGB4444) {
+		check(smol2d_colour_pixel(cs, csky) == 0x0000);
+		check(smol2d_colour_pixel(cs, cbar) == 0x8fc2);
+		check(smol2d_colour_pixel(cs, cdot) == 0xffff);
+	} else if (cs == SMOL2D_CS_ARGB1555) {
+		check(smol2d_colour_pixel(cs, csky) == 0x0000);
+		check(smol2d_colour_pixel(cs, cbar) == 0xfb04);
+		check(smol2d_colour_pixel(cs, cdot) == 0xffff);
+	}
 
 	smol2d_px_fill(frame, W, H, W * bpp, bpp, 0, 0, W, H,
 		       smol2d_colour_pixel(cs, csky));
@@ -315,6 +350,12 @@ int main(void)
 		{ "C8 into RG16 through the palette, turned", SMOL2D_CS_C8, DRM_FORMAT_RGB565, 2, 1, 1 },
 		{ "C8 into C8", SMOL2D_CS_C8, DRM_FORMAT_C8, 1, 0, 0 },
 		{ "C8 into C8, turned", SMOL2D_CS_C8, DRM_FORMAT_C8, 1, 1, 0 },
+		{ "ARGB4444 into AR12", SMOL2D_CS_ARGB4444, DRM_FORMAT_ARGB4444, 2, 0, 0 },
+		{ "ARGB4444 into AR12 from the environment, turned",
+		  SMOL2D_CS_ARGB4444, DRM_FORMAT_ARGB4444, 2, 1, 1 },
+		{ "ARGB1555 into AR15", SMOL2D_CS_ARGB1555, DRM_FORMAT_ARGB1555, 2, 0, 0 },
+		{ "ARGB1555 into AR15 from the environment, turned",
+		  SMOL2D_CS_ARGB1555, DRM_FORMAT_ARGB1555, 2, 1, 1 },
 		{ "the colourspace's own format when none is given",
 		  SMOL2D_CS_RGB565, 0, 2, 0, 0 },
 	};
@@ -326,6 +367,9 @@ int main(void)
 	refused("RGB565 into AR24 is refused", SMOL2D_CS_RGB565, DRM_FORMAT_ARGB8888);
 	refused("ARGB8888 into RG16 is refused", SMOL2D_CS_ARGB8888, DRM_FORMAT_RGB565);
 	refused("C8 into AR24 is refused", SMOL2D_CS_C8, DRM_FORMAT_ARGB8888);
+	refused("ARGB4444 into AR15 is refused", SMOL2D_CS_ARGB4444, DRM_FORMAT_ARGB1555);
+	refused("ARGB1555 into RG16 is refused", SMOL2D_CS_ARGB1555, DRM_FORMAT_RGB565);
+	refused("RGB565 into AR12 is refused", SMOL2D_CS_RGB565, DRM_FORMAT_ARGB4444);
 
 	if (failures) {
 		printf("%u checks failed\n", failures);

@@ -238,6 +238,28 @@ static void test_copy(unsigned int bpp)
 	free(rot.pixels);
 }
 
+/*
+ * A blit carries alpha across rather than blending: a transparent source
+ * pixel lands as a transparent pixel over whatever was there, and only the
+ * key leaves anything out.
+ */
+static void test_alpha_carried(void)
+{
+	uint16_t dst[4] = { 0xffff, 0xffff, 0xffff, 0xffff };
+	const uint16_t src[4] = { 0x0000, 0x8f00, 0x00f0, 0xf00f };
+
+	smol2d_px_blit((uint8_t *)dst, 4, 1, 8, (const uint8_t *)src, 4, 1, 8, 2,
+		       0, 0, -1);
+	check(dst[0] == 0x0000 && dst[1] == 0x8f00 && dst[2] == 0x00f0 &&
+	      dst[3] == 0xf00f);
+
+	dst[0] = dst[1] = dst[2] = dst[3] = 0xffff;
+	smol2d_px_blit((uint8_t *)dst, 4, 1, 8, (const uint8_t *)src, 4, 1, 8, 2,
+		       0, 0, 0);
+	check(dst[0] == 0xffff && dst[1] == 0x8f00 && dst[2] == 0x00f0 &&
+	      dst[3] == 0xf00f);
+}
+
 /* The one byte helpers and the any depth ones at one byte are the same thing */
 static void test_c8_agrees(void)
 {
@@ -266,19 +288,64 @@ static void test_colours(void)
 {
 	const struct smol2d_colour c = { .chunky = { .r = 0xff, .g = 0x80, .b = 0x08 } };
 	const struct smol2d_colour i = { .indexed = { .index = 200 } };
+	const struct smol2d_colour none = SMOL2D_COLOUR_NONE;
+	const struct smol2d_colour half = smol2d_colour_argb(0x80, 0xff, 0x80, 0x08);
+	const struct smol2d_colour faint = smol2d_colour_argb(0x7f, 0xff, 0x80, 0x08);
 
 	check(smol2d_cs_bpp(SMOL2D_CS_C8) == 1);
 	check(smol2d_cs_bpp(SMOL2D_CS_RGB565) == 2);
 	check(smol2d_cs_bpp(SMOL2D_CS_ARGB8888) == 4);
+	check(smol2d_cs_bpp(SMOL2D_CS_ARGB4444) == 2);
+	check(smol2d_cs_bpp(SMOL2D_CS_ARGB1555) == 2);
+
+	check(!smol2d_cs_hasalpha(SMOL2D_CS_C8));
+	check(!smol2d_cs_hasalpha(SMOL2D_CS_RGB565));
+	check(smol2d_cs_hasalpha(SMOL2D_CS_ARGB8888));
+	check(smol2d_cs_hasalpha(SMOL2D_CS_ARGB4444));
+	check(smol2d_cs_hasalpha(SMOL2D_CS_ARGB1555));
 
 	check(smol2d_rgb565(0xff, 0xff, 0xff) == 0xffff);
 	check(smol2d_rgb565(0xff, 0, 0) == 0xf800);
 	check(smol2d_rgb565(0, 0xff, 0) == 0x07e0);
 	check(smol2d_rgb565(0, 0, 0xff) == 0x001f);
 
+	check(smol2d_argb4444(0xff, 0xff, 0xff, 0xff) == 0xffff);
+	check(smol2d_argb4444(0xff, 0, 0, 0) == 0xf000);
+	check(smol2d_argb4444(0, 0xff, 0, 0) == 0x0f00);
+	check(smol2d_argb4444(0, 0, 0xff, 0) == 0x00f0);
+	check(smol2d_argb4444(0, 0, 0, 0xff) == 0x000f);
+	check(smol2d_argb4444(0x12, 0x34, 0x56, 0x78) == 0x1357);
+
+	check(smol2d_argb1555(0xff, 0xff, 0xff, 0xff) == 0xffff);
+	check(smol2d_argb1555(0xff, 0, 0, 0) == 0x8000);
+	check(smol2d_argb1555(0x7f, 0, 0, 0) == 0x0000);
+	check(smol2d_argb1555(0, 0xff, 0, 0) == 0x7c00);
+	check(smol2d_argb1555(0, 0, 0xff, 0) == 0x03e0);
+	check(smol2d_argb1555(0, 0, 0, 0xff) == 0x001f);
+
+	/* a colour left as it was is opaque everywhere */
+	check(c.transparency == 0);
 	check(smol2d_colour_pixel(SMOL2D_CS_C8, &i) == 200);
 	check(smol2d_colour_pixel(SMOL2D_CS_RGB565, &c) == 0xfc01);
 	check(smol2d_colour_pixel(SMOL2D_CS_ARGB8888, &c) == 0xffff8008);
+	check(smol2d_colour_pixel(SMOL2D_CS_ARGB4444, &c) == 0xff80);
+	check(smol2d_colour_pixel(SMOL2D_CS_ARGB1555, &c) == 0xfe01);
+
+	/* nothing at all is alpha 0 with alpha, and still a colour without */
+	check(none.transparency == SMOL2D_TRANSPARENT);
+	check(smol2d_colour_pixel(SMOL2D_CS_ARGB8888, &none) == 0);
+	check(smol2d_colour_pixel(SMOL2D_CS_ARGB4444, &none) == 0);
+	check(smol2d_colour_pixel(SMOL2D_CS_ARGB1555, &none) == 0);
+	check(smol2d_colour_pixel(SMOL2D_CS_RGB565, &none) == 0);
+	check(smol2d_colour_pixel(SMOL2D_CS_C8, &none) == 0);
+
+	/* half way: the top bits of the alpha, where there is room for them */
+	check(half.transparency == 0x7f);
+	check(smol2d_colour_pixel(SMOL2D_CS_ARGB8888, &half) == 0x80ff8008);
+	check(smol2d_colour_pixel(SMOL2D_CS_ARGB4444, &half) == 0x8f80);
+	check(smol2d_colour_pixel(SMOL2D_CS_ARGB1555, &half) == 0xfe01);
+	check(smol2d_colour_pixel(SMOL2D_CS_ARGB1555, &faint) == 0x7e01);
+	check(smol2d_colour_pixel(SMOL2D_CS_RGB565, &half) == 0xfc01);
 }
 
 int main(void)
@@ -296,6 +363,8 @@ int main(void)
 		test_blit(depths[i]);
 		test_copy(depths[i]);
 	}
+
+	test_alpha_carried();
 
 	if (failures) {
 		printf("%u checks failed\n", failures);
