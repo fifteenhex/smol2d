@@ -6,7 +6,13 @@
  * the small fills stay on the CPU, so a frame exercises both paths and the
  * order between them.
  *
- *	rgb565sprites [argb8888]
+ * In a colourspace with alpha it is an overlay instead: the backbuffer is
+ * cleared to nothing, so whatever the display composes it over shows through,
+ * the bar is half there, and the balls are solid. On a plane of its own above
+ * a game that is a menu fading in; on a plane with nothing under it the clear
+ * is black.
+ *
+ *	rgb565sprites [argb8888|argb4444|argb1555]
  */
 #ifndef NOLIBC
 #include <stdio.h>
@@ -77,8 +83,8 @@ static unsigned int rnd(unsigned int *seed, unsigned int n)
 
 int main(int argc, char **argv)
 {
-	const struct smol2d_colour sky = { .chunky = { .r = 0x10, .g = 0x20, .b = 0x50 } };
-	const struct smol2d_colour bar = { .chunky = { .r = 0xf0, .g = 0xc0, .b = 0x20 } };
+	struct smol2d_colour sky = { .chunky = { .r = 0x10, .g = 0x20, .b = 0x50 } };
+	struct smol2d_colour bar = { .chunky = { .r = 0xf0, .g = 0xc0, .b = 0x20 } };
 	enum smol2d_colourspace cs = SMOL2D_CS_RGB565;
 	struct smol2d_pipeline *pipeline;
 	struct smol2d_tex *backbuffer, *tex[3];
@@ -92,6 +98,16 @@ int main(int argc, char **argv)
 
 	if (argc > 1 && !strcmp(argv[1], "argb8888"))
 		cs = SMOL2D_CS_ARGB8888;
+	else if (argc > 1 && !strcmp(argv[1], "argb4444"))
+		cs = SMOL2D_CS_ARGB4444;
+	else if (argc > 1 && !strcmp(argv[1], "argb1555"))
+		cs = SMOL2D_CS_ARGB1555;
+
+	/* an overlay: see-through where nothing is drawn, a backdrop half there */
+	if (smol2d_cs_hasalpha(cs)) {
+		sky.transparency = SMOL2D_TRANSPARENT;
+		bar.transparency = 0x80;
+	}
 
 	if (smol2d_init(&backend_cntx, cs)) {
 		fprintf(stderr, "could not open a display\n");
