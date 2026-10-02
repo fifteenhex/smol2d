@@ -494,6 +494,67 @@ static inline void smol2d_c8_copy_lut32(void *dst, unsigned int dstpitch,
 	}
 }
 
+/*
+ * RGB565 out to a 32bpp scan-out buffer, opaque. The same situation as the
+ * indexed copy above and for the same reason: the layer a program is handed has
+ * an alpha channel when something underneath it has to show through, and a
+ * program whose renderer produces 16 bit pixels - an emulator of a machine whose
+ * video chip did - still has to land in it.
+ *
+ * The expansion replicates the top bits into the bottom ones rather than shifting
+ * and leaving zeros, so that white comes out white: 0x1f becomes 0xff and not
+ * 0xf8, and a ramp stays a ramp.
+ *
+ * Each row is copied into a buffer on the stack before being converted, which
+ * looks like pointless work and is worth about thirty milliseconds a frame on the
+ * SigmaStar: the source is a dumb buffer so that the engine can reach it, which
+ * means it is uncached, and reading it two bytes at a time is one bus transaction
+ * per pixel. memcpy reads it in bursts; the arithmetic then happens in cache.
+ */
+#ifndef SMOL2D_ROW_MAX
+#define SMOL2D_ROW_MAX	2048
+#endif
+static inline void smol2d_rgb565_copy_argb32(void *dst, unsigned int dstpitch,
+					     const uint16_t *src,
+					     unsigned int srcpitch,
+					     unsigned int w, unsigned int h,
+					     int rot180)
+{
+	uint16_t line[SMOL2D_ROW_MAX];
+	unsigned int row, col;
+
+	if (w > SMOL2D_ROW_MAX)
+		return;
+
+	for (row = 0; row < h; row++) {
+		uint32_t *d = (uint32_t *)((uint8_t *)dst + (size_t)row * dstpitch);
+		const uint16_t *s = line;
+		int step = 1;
+
+		memcpy(line, (const uint8_t *)src +
+			     (size_t)(rot180 ? h - 1 - row : row) * srcpitch,
+		       (size_t)w * sizeof(line[0]));
+
+		if (rot180) {
+			s += w - 1;
+			step = -1;
+		}
+
+		for (col = 0; col < w; col++, s += step) {
+			uint32_t p = *s;
+			uint32_t r = (p >> 11) & 0x1f;
+			uint32_t g = (p >> 5) & 0x3f;
+			uint32_t b = p & 0x1f;
+
+			r = (r << 3) | (r >> 2);
+			g = (g << 2) | (g >> 4);
+			b = (b << 3) | (b >> 2);
+
+			*d++ = 0xff000000u | (r << 16) | (g << 8) | b;
+		}
+	}
+}
+
 /* 8 bits a channel down to RGB565, which is what the lookup table holds */
 static inline uint16_t smol2d_rgb565(uint8_t r, uint8_t g, uint8_t b)
 {

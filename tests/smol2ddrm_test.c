@@ -194,13 +194,19 @@ static void handframe(uint8_t *frame, enum smol2d_colourspace cs)
  */
 static void expectsurface(const struct owner *o, const uint8_t *frame,
 			  enum smol2d_colourspace cs, unsigned int surfbpp,
-			  int rot180, const uint16_t *lut)
+			  int rot180, const uint16_t *lut, const uint32_t *lut32)
 {
 	uint8_t *want = calloc(o->stride, H);
 	unsigned int y;
 
 	if (cs == SMOL2D_CS_C8 && surfbpp == 2)
 		smol2d_c8_copy_lut16(want, o->stride, frame, W, H, lut, rot180);
+	else if (cs == SMOL2D_CS_C8 && surfbpp == 4)
+		smol2d_c8_copy_lut32(want, o->stride, frame, W, H, lut32, rot180);
+	else if (cs == SMOL2D_CS_RGB565 && surfbpp == 4)
+		smol2d_rgb565_copy_argb32(want, o->stride,
+					  (const uint16_t *) frame, W * 2, W, H,
+					  rot180);
 	else if (rot180)
 		smol2d_px_copy_rot180(want, o->stride, frame, W * surfbpp, W, H,
 				      surfbpp);
@@ -232,6 +238,7 @@ static void runcase(const struct testcase *tc)
 {
 	struct smol2d_palette palette;
 	uint16_t lut[256];
+	uint32_t lut32[256];
 	struct owner o;
 	uint8_t *frame;
 	void *be;
@@ -289,16 +296,20 @@ static void runcase(const struct testcase *tc)
 	palette.colours[1] = sky.chunky;
 	palette.colours[2] = bar.chunky;
 	palette.colours[3] = dot.chunky;
-	for (i = 0; i < 256; i++)
+	for (i = 0; i < 256; i++) {
 		lut[i] = smol2d_rgb565(palette.colours[i].r, palette.colours[i].g,
 				       palette.colours[i].b);
+		lut32[i] = 0xff000000u | ((uint32_t) palette.colours[i].r << 16) |
+			   ((uint32_t) palette.colours[i].g << 8) |
+			   palette.colours[i].b;
+	}
 	check(!smol2d_setpalette(be, &palette));
 
 	check(!drawframe(be, tc->cs));
 
 	frame = calloc(W * smol2d_cs_bpp(tc->cs), H);
 	handframe(frame, tc->cs);
-	expectsurface(&o, frame, tc->cs, tc->surfbpp, tc->rot180, lut);
+	expectsurface(&o, frame, tc->cs, tc->surfbpp, tc->rot180, lut, lut32);
 	free(frame);
 
 	/* a second frame lands the same way; nothing is left from the first */
@@ -358,15 +369,24 @@ int main(void)
 		  SMOL2D_CS_ARGB1555, DRM_FORMAT_ARGB1555, 2, 1, 1 },
 		{ "the colourspace's own format when none is given",
 		  SMOL2D_CS_RGB565, 0, 2, 0, 0 },
+		/*
+		 * Into a layer with an alpha channel, which is what miyoodaemon
+		 * hands out when something below it has to show through. Neither
+		 * an indexed program nor one drawing 16 bit pixels is thereby
+		 * stopped from using it: present() converts.
+		 */
+		{ "C8 into AR24", SMOL2D_CS_C8, DRM_FORMAT_ARGB8888, 4, 0, 0 },
+		{ "C8 into AR24, turned", SMOL2D_CS_C8, DRM_FORMAT_ARGB8888, 4, 1, 0 },
+		{ "RGB565 into AR24", SMOL2D_CS_RGB565, DRM_FORMAT_ARGB8888, 4, 0, 0 },
+		{ "RGB565 into AR24, turned",
+		  SMOL2D_CS_RGB565, DRM_FORMAT_ARGB8888, 4, 1, 0 },
 	};
 	unsigned int i;
 
 	for (i = 0; i < sizeof(cases) / sizeof(cases[0]); i++)
 		runcase(&cases[i]);
 
-	refused("RGB565 into AR24 is refused", SMOL2D_CS_RGB565, DRM_FORMAT_ARGB8888);
 	refused("ARGB8888 into RG16 is refused", SMOL2D_CS_ARGB8888, DRM_FORMAT_RGB565);
-	refused("C8 into AR24 is refused", SMOL2D_CS_C8, DRM_FORMAT_ARGB8888);
 	refused("ARGB4444 into AR15 is refused", SMOL2D_CS_ARGB4444, DRM_FORMAT_ARGB1555);
 	refused("ARGB1555 into RG16 is refused", SMOL2D_CS_ARGB1555, DRM_FORMAT_RGB565);
 	refused("RGB565 into AR12 is refused", SMOL2D_CS_RGB565, DRM_FORMAT_ARGB4444);

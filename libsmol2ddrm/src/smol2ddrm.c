@@ -44,6 +44,14 @@ struct drm_tex {
 	struct smol2d_tex tex;
 	uint8_t *pixels;
 	unsigned int stride;
+	/*
+	 * What the pixels in *this* buffer are, which is not always what the
+	 * session draws in: an imported surface is whatever its owner made it,
+	 * and a C8 session on a display with no indexed plane scans out in RGB565.
+	 * The engine has to be told the truth about both ends of a blit or it
+	 * writes the right pixels at the wrong size.
+	 */
+	uint32_t fourcc;
 	int key;
 	bool builtin;
 	bool dumb;
@@ -241,7 +249,7 @@ static bool ge_register(struct drm_backend *be, struct drm_tex *t)
 	t->ge.width = t->tex.w;
 	t->ge.height = t->tex.h;
 	t->ge.pitch = t->stride;
-	t->ge.fourcc = be->fourcc;
+	t->ge.fourcc = t->fourcc ? t->fourcc : be->fourcc;
 
 	return true;
 }
@@ -776,12 +784,15 @@ static uint8_t surfacebpp(enum smol2d_colourspace cs, uint32_t fourcc)
 	case DRM_FORMAT_ARGB8888:
 	case DRM_FORMAT_XRGB8888:
 		/*
-		 * C8 here too, opaque, the palette applied on the way out as it
-		 * is for RG16: the layer a program is handed has an alpha
+		 * C8 and RGB565 here too, opaque, converted on the way out as
+		 * C8 is for RG16: the layer a program is handed has an alpha
 		 * channel when something below it has to show through, and that
-		 * is not a reason an indexed program cannot draw into it.
+		 * is not a reason a program drawing indexed colour - or the 16
+		 * bit pixels an emulated video chip produces - cannot draw into
+		 * it.
 		 */
-		return cs == SMOL2D_CS_ARGB8888 || cs == SMOL2D_CS_C8 ? 32 : 0;
+		return cs == SMOL2D_CS_ARGB8888 || cs == SMOL2D_CS_C8 ||
+		       cs == SMOL2D_CS_RGB565 ? 32 : 0;
 	case DRM_FORMAT_ARGB4444:
 		return cs == SMOL2D_CS_ARGB4444 ? 16 : 0;
 	case DRM_FORMAT_ARGB1555:
@@ -804,6 +815,7 @@ static int scanout_init(struct drm_backend *be, struct drm_tex *t,
 
 	tex_reset(t, be->mode.hdisplay, be->mode.vdisplay);
 	t->builtin = true;
+	t->fourcc = fourcc;
 
 	if (smoldrm_createdumbbuffer(be->card, be->mode.hdisplay,
 				     be->mode.vdisplay, bpp, &t->buffer))
@@ -906,6 +918,7 @@ static int surface_import(struct drm_backend *be, struct drm_tex *t,
 
 	tex_reset(t, surface->width, surface->height);
 	t->builtin = true;
+	t->fourcc = fourcc;
 	t->stride = surface->stride;
 	t->mapped = (size_t)surface->stride * surface->height;
 
@@ -1654,8 +1667,20 @@ int smol2d_present(void *backend_cntx)
 					     frame->tex.h, be->lut16, be->rot180);
 		surface_sync(out, DMA_BUF_SYNC_END | DMA_BUF_SYNC_WRITE);
 	} else if (!ge_reaches(be, frame, out) || ge_present(be, out, be->back)) {
+		/*
+		 * The engine first, which is asked even when the two differ in
+		 * format: a blit carries a fourcc for each side and the hardware
+		 * converts between them, so a 16 bit session into a 32 bit
+		 * surface costs nothing here. What follows is for a machine with
+		 * no engine, or one whose engine has refused a job.
+		 */
 		surface_sync(out, DMA_BUF_SYNC_START | DMA_BUF_SYNC_WRITE);
-		if (be->rot180)
+		if (be->cs == SMOL2D_CS_RGB565 && be->scanoutbpp == 32)
+			smol2d_rgb565_copy_argb32(out->pixels, out->stride,
+						  (const uint16_t *) frame->pixels,
+						  frame->stride, frame->tex.w,
+						  frame->tex.h, be->rot180);
+		else if (be->rot180)
 			smol2d_px_copy_rot180(out->pixels, out->stride,
 					      frame->pixels, frame->stride,
 					      frame->tex.w, frame->tex.h, be->bpp);
