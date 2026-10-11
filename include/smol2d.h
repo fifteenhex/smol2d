@@ -262,6 +262,14 @@ int smol2d_setrotation(void *backend_cntx, unsigned int degrees);
 int smol2d_present(void *backend_cntx);
 
 /*
+ * Put the panel back on the first buffer of a handed-over ring, for giving the
+ * screen to a program that knows nothing about the ring and will draw into that
+ * buffer alone. A no-op when this owns the display or was handed a single
+ * buffer.
+ */
+int smol2d_park(void *backend_cntx);
+
+/*
  * Drawing described as data. The list is handed over once and made ready then;
  * per frame only the fields marked dynamic are written, through
  * smol2d_pipeline_params(), which hands back the pipeline's own copy of an op.
