@@ -37,6 +37,7 @@
 
 struct drm_backend;
 static void ring_open(struct drm_backend *be);
+static int ring_live(struct drm_backend *be);
 static void ring_wait(struct drm_backend *be, unsigned int next);
 static void ring_show(struct drm_backend *be, unsigned int index);
 
@@ -1146,8 +1147,24 @@ int smol2d_init_surfaces(void **backend_cntx, enum smol2d_colourspace cs,
 
 	be->back = 0;
 
-	if (nsurfaces > 1)
+	if (nsurfaces > 1) {
 		ring_open(be);
+
+		/*
+		 * And if there is no way to say which buffer is finished, use
+		 * one of them and nothing else. Drawing round a ring nobody
+		 * flips puts two frames in three into memory that is not being
+		 * scanned out, which looks like the program has hung; before
+		 * the ring existed the same program drew into the one buffer it
+		 * was given and worked. A consumer built without the bus, or an
+		 * owner that handed over a ring and no topic, gets that back.
+		 */
+		if (!ring_live(be)) {
+			printf("smol2d: no way to say a frame is finished, so using one buffer of %u\n",
+			       nsurfaces);
+			be->nscanout = 1;
+		}
+	}
 
 	/* the frame is the surface's size; mode is only ever read for that */
 	be->mode.hdisplay = (uint16_t)surfaces[0].width;
@@ -1708,6 +1725,11 @@ void smol2d_pipeline_destroy(void *backend_cntx, struct smol2d_pipeline *pipelin
 }
 
 #ifdef SMOL2D_HAVE_SMOLBUS
+static int ring_live(struct drm_backend *be)
+{
+	return be->onbus && be->showtopic;
+}
+
 /*
  * The display's owner answering with the buffer it has just put on the panel.
  * That is the only way to know a buffer is off the screen and safe to draw into
@@ -1815,6 +1837,7 @@ static void ring_show(struct drm_backend *be, unsigned int index)
 }
 #else
 static void ring_open(struct drm_backend *be) { (void) be; }
+static int ring_live(struct drm_backend *be) { (void) be; return 0; }
 static void ring_wait(struct drm_backend *be, unsigned int next)
 {
 	(void) be;
