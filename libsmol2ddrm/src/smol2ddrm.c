@@ -13,6 +13,9 @@
 #include <time.h>
 #include <unistd.h>
 #endif
+#ifdef SMOL2D_HAVE_VEU
+#include "veu.h"
+#endif
 
 #include <smoldrm.h>
 #include <drm/drm_fourcc.h>
@@ -132,8 +135,20 @@ struct drm_backend {
 	uint64_t period;
 	uint64_t nextframe;
 
-	/* a backbuffer smaller than the display, stretched on the way out */
+	/*
+	 * A backbuffer smaller than the display, stretched on the way out.
+	 * scaling says it is; the VEU does the stretch where there is one,
+	 * reading a palette-expanded copy out of its own memory and writing
+	 * straight into the scan-out buffer, which is why their physical
+	 * addresses are kept here.
+	 */
 	bool scaling;
+#ifdef SMOL2D_HAVE_VEU
+	struct veu *veu;
+	void *stage;
+	uint32_t stage_phys;
+	uint32_t scanout_phys[NBUFFERS];
+#endif
 
 #ifdef SMOL2D_HAVE_GE
 	struct ge_cntx ge;
@@ -1854,6 +1869,68 @@ static void ring_show(struct drm_backend *be, unsigned int index)
 }
 #endif
 
+#ifdef SMOL2D_HAVE_VEU
+/*
+ * Everything the engine needs before it can be used: itself, somewhere to put
+ * the palette-expanded frame where it can read it, and where each scan-out
+ * buffer is in memory, which only the kernel knows.  Any of those missing and
+ * this is a software stretch instead, which still works.
+ *
+ * Measured on an SH7724 at 500 MHz, 400x240 into 800x480:
+ *
+ *	VEU				22.8 ms
+ *	CPU, palette and stretch fused	 5.3 ms
+ *	the writes alone, no reads	 2.8 ms
+ *
+ * So the engine is four times slower than the processor at its own speciality
+ * - it moves about 42 MB/s where the CPU writes 278 - and no filter mode,
+ * ratio or transform setting changes that.  Running the two together on
+ * different halves of the frame is no better either: the best split is some
+ * 90 rows of 480, worth a millisecond of a 23 ms frame on paper and nothing
+ * at all once both engines are contending for the same SDRAM.  That is why
+ * this is off unless SMOL2D_VEU is set: it is here because it leaves the
+ * processor free, not because it is quick.
+ */
+static void veu_setup(struct drm_backend *be)
+{
+	size_t need = (size_t)be->backbuffer.tex.w * be->backbuffer.tex.h * 2;
+	unsigned int i;
+
+	if (!getenv("SMOL2D_VEU"))
+		return;
+
+	be->veu = veu_open();
+	if (!be->veu)
+		return;
+
+	be->stage = veu_staging(be->veu, need, &be->stage_phys);
+	if (!be->stage)
+		goto give_up;
+
+	for (i = 0; i < be->nscanout; i++) {
+		be->scanout_phys[i] = veu_fb_phys(0, be->scanout[i].buffer.fbid);
+		if (!be->scanout_phys[i])
+			goto give_up;
+	}
+
+	return;
+give_up:
+	veu_close(be->veu);
+	be->veu = NULL;
+}
+
+static void veu_teardown(struct drm_backend *be)
+{
+	if (be->veu) {
+		veu_close(be->veu);
+		be->veu = NULL;
+	}
+}
+#else
+static void veu_setup(struct drm_backend *be) { (void) be; }
+static void veu_teardown(struct drm_backend *be) { (void) be; }
+#endif
+
 /*
  * Whoever owns the display is the only one that can flip it.  Owning it here
  * means asking for the flip; being handed a ring means saying which buffer is
@@ -1903,6 +1980,34 @@ static int present_scaled(struct drm_backend *be, struct drm_tex *out,
 	unsigned int sw = frame->tex.w, sh = frame->tex.h;
 	unsigned int dw = out->tex.w, dh = out->tex.h;
 
+#ifdef SMOL2D_HAVE_VEU
+	/*
+	 * The engine stretches the whole frame: expand the palette into the
+	 * staging buffer it can read, point it at the scan-out page the panel
+	 * is not showing, and wait.  The CPU does nothing in between on
+	 * purpose - see the note above veu_setup() for why sharing the work
+	 * does not pay.
+	 */
+	if (be->veu) {
+		smol2d_c8_copy_lut16(be->stage, sw * 2, frame->pixels, sw, sh,
+				     be->lut16, false);
+
+		if (!veu_start(be->veu, be->stage_phys, sw, sh, sw * 2,
+			       be->scanout_phys[be->back], dw, dh,
+			       out->stride, dh)) {
+			veu_wait(be->veu);
+			flip_to(be, be->back);
+			be->back = (be->back + 1) % be->nscanout;
+			pace(be);
+
+			return 0;
+		}
+
+		/* it has stopped answering: finish this frame on the CPU */
+		veu_teardown(be);
+	}
+#endif
+
 	surface_sync(out, DMA_BUF_SYNC_START | DMA_BUF_SYNC_WRITE);
 	smol2d_c8_scale_lut16(out->pixels, out->stride, dw, dh, frame->pixels,
 			      sw, sh, be->lut16);
@@ -1929,6 +2034,7 @@ int smol2d_setsource(void *backend_cntx, unsigned int w, unsigned int h)
 		return -1;
 
 	if (w == be->mode.hdisplay && h == be->mode.vdisplay) {
+		veu_teardown(be);
 		be->scaling = false;
 		return 0;
 	}
@@ -1944,8 +2050,15 @@ int smol2d_setsource(void *backend_cntx, unsigned int w, unsigned int h)
 	be->backbuffer.builtin = true;
 	be->scaling = true;
 
-	printf("smol2d: %ux%u stretched to %ux%u\n", w, h, be->mode.hdisplay,
-	       be->mode.vdisplay);
+	veu_setup(be);
+
+	printf("smol2d: %ux%u stretched to %ux%u by %s\n", w, h,
+	       be->mode.hdisplay, be->mode.vdisplay,
+#ifdef SMOL2D_HAVE_VEU
+	       be->veu ? "the VEU" : "the CPU");
+#else
+	       "the CPU");
+#endif
 
 	return 0;
 }

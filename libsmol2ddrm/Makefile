@@ -21,6 +21,17 @@ else
 $(warning no libge at $(LIBGEDIR), building the DRM backend without the GE)
 endif
 
+# The VEU is the SH-Mobile video engine, which is on the chip rather than
+# checked out next door, so ask the compiler what it is building for. It is
+# only ever used when SMOL2D_VEU is set in the environment: on an SH7724 it
+# is four times slower than the processor at the same stretch, and is here
+# for leaving the CPU free rather than for speed.
+ifneq (,$(filter sh%,$(shell $(CC) -dumpmachine 2>/dev/null)))
+CFLAGS += -DSMOL2D_HAVE_VEU
+OBJS += src/veu.o
+NOLIBC_OBJS += src/veu_nolibc.o
+endif
+
 ARCHIVES = libsmol2ddrm.a
 
 NOLIBC_ARCHIVE = libsmol2ddrm_nolibc.a
@@ -34,7 +45,9 @@ all: $(ARCHIVES)
 libsmol2ddrm.a: $(OBJS)
 	$(AR) rcs $@ $^
 
-src/smol2ddrm.o: src/smol2ddrm.c ../smoldrm/smoldrm.h ../include/smol2d.h
+src/smol2ddrm.o: src/smol2ddrm.c ../smoldrm/smoldrm.h ../include/smol2d.h src/veu.h
+
+src/veu.o: src/veu.c src/veu.h
 
 src/libge.o: $(LIBGEDIR)/libge.c $(LIBGEDIR)/libge.h $(LIBGEDIR)/mstar_ge.h
 	$(CC) $(CFLAGS) -c -o $@ $<
@@ -42,7 +55,10 @@ src/libge.o: $(LIBGEDIR)/libge.c $(LIBGEDIR)/libge.h $(LIBGEDIR)/mstar_ge.h
 $(NOLIBC_ARCHIVE): $(NOLIBC_OBJS)
 	$(AR) rcs $@ $^
 
-src/smol2ddrm_nolibc.o: src/smol2ddrm.c ../smoldrm/smoldrm.h ../include/smol2d.h
+src/smol2ddrm_nolibc.o: src/smol2ddrm.c ../smoldrm/smoldrm.h ../include/smol2d.h src/veu.h
+	$(CC) $(NOLIBC_CFLAGS) $(CFLAGS) -c -o $@ $<
+
+src/veu_nolibc.o: src/veu.c src/veu.h
 	$(CC) $(NOLIBC_CFLAGS) $(CFLAGS) -c -o $@ $<
 
 src/libge_nolibc.o: $(LIBGEDIR)/libge.c $(LIBGEDIR)/libge.h $(LIBGEDIR)/mstar_ge.h
