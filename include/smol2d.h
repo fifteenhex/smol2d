@@ -216,6 +216,19 @@ void smol2d_mask_destroy(void *backend_cntx, struct smol2d_mask *mask);
 /* Get a texture for the screen you should be building */
 struct smol2d_tex *smol2d_getbackbuffer(void *backend_cntx);
 
+/*
+ * Ask for a backbuffer smaller than the display, which present() then scales
+ * up to fill it.  A software renderer gets its frame rate back by drawing a
+ * quarter of the pixels; where the machine has an engine that can scale - a
+ * VEU on SH-Mobile - the stretch costs the CPU nothing at all, and overlaps
+ * with drawing the next frame.
+ *
+ * Returns 0 if the backend will do it, in which case smol2d_getbackbuffer()
+ * from then on is w by h, and -1 if it will not, in which case nothing has
+ * changed and the caller should carry on at the display's own size.
+ */
+int smol2d_setsource(void *backend_cntx, unsigned int w, unsigned int h);
+
 
 int smol2d_tex_create(void *backend_cntx,
 		      struct smol2d_tex **tex,
@@ -468,6 +481,40 @@ static inline void smol2d_c8_copy_lut16(void *dst, unsigned int dstpitch,
 
 			for (col = 0; col < w; col++)
 				*d++ = lut[*s++];
+		}
+	}
+}
+
+/*
+ * The same, scaled: a frame smaller than the display, stretched to fill it,
+ * nearest neighbour.  A software renderer drawing a quarter of the pixels and
+ * showing them full screen is the case this is for, and on a machine with an
+ * engine - a GE, a VEU - the backend hands this to the hardware instead and
+ * the CPU only does the palette.
+ */
+static inline void smol2d_c8_scale_lut16(void *dst, unsigned int dstpitch,
+					 unsigned int dw, unsigned int dh,
+					 const uint8_t *src, unsigned int sw,
+					 unsigned int sh, const uint16_t *lut)
+{
+	unsigned int row, col;
+
+	for (row = 0; row < dh; row++) {
+		uint16_t *d = (uint16_t *)((uint8_t *)dst + (size_t)row * dstpitch);
+		const uint8_t *s = src + (size_t)(row * sh / dh) * sw;
+
+		if (dw == sw * 2) {
+			/* the common one: every pixel twice, written as pairs */
+			uint32_t *d32 = (uint32_t *)d;
+
+			for (col = 0; col < sw; col++) {
+				uint32_t v = lut[s[col]];
+
+				d32[col] = v | (v << 16);
+			}
+		} else {
+			for (col = 0; col < dw; col++)
+				*d++ = lut[s[col * sw / dw]];
 		}
 	}
 }

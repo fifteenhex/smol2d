@@ -131,6 +131,10 @@ struct drm_backend {
 	uint64_t start;
 	uint64_t period;
 	uint64_t nextframe;
+
+	/* a backbuffer smaller than the display, stretched on the way out */
+	bool scaling;
+
 #ifdef SMOL2D_HAVE_GE
 	struct ge_cntx ge;
 	bool hasge;
@@ -1850,6 +1854,102 @@ static void ring_show(struct drm_backend *be, unsigned int index)
 }
 #endif
 
+/*
+ * Whoever owns the display is the only one that can flip it.  Owning it here
+ * means asking for the flip; being handed a ring means saying which buffer is
+ * finished and letting the owner flip on the blank, which comes to the same
+ * thing a process away.  Being handed a single buffer means neither, and the
+ * frame is on the panel as soon as it is written - in pieces, if anything is
+ * moving.
+ *
+ * A page flip already takes effect on the next blank, so waiting for one
+ * before asking costs a whole refresh: the flip goes in just after a blank and
+ * lands on the one after that.  Every frame then takes two refreshes however
+ * fast it was drawn, and the rate quantises to half the panel's.  Ask first,
+ * and wait only when the last flip has not landed yet, which is the one case
+ * there is something to wait for.
+ */
+static int flip_to(struct drm_backend *be, unsigned int index)
+{
+	struct drm_tex *out = &be->scanout[index];
+
+	if (!be->owned) {
+		if (be->nscanout > 1)
+			ring_show(be, index);
+		return 0;
+	}
+
+	if (smoldrm_pageflip(be->card, be->crtc_id, out->buffer.fbid)) {
+		smoldrm_waitforvblank(be->card);
+
+		if (smoldrm_pageflip(be->card, be->crtc_id, out->buffer.fbid))
+			return smoldrm_attachdumbbuffertocrtc(&out->buffer,
+							      be->conn_id,
+							      be->crtc_id,
+							      &be->mode);
+	}
+
+	return 0;
+}
+
+/*
+ * A frame smaller than the display, stretched on the way out: nearest
+ * neighbour, the palette applied in the same pass, into the scan-out buffer
+ * the panel is not reading, and then a flip.
+ */
+static int present_scaled(struct drm_backend *be, struct drm_tex *out,
+			  const struct drm_tex *frame)
+{
+	unsigned int sw = frame->tex.w, sh = frame->tex.h;
+	unsigned int dw = out->tex.w, dh = out->tex.h;
+
+	surface_sync(out, DMA_BUF_SYNC_START | DMA_BUF_SYNC_WRITE);
+	smol2d_c8_scale_lut16(out->pixels, out->stride, dw, dh, frame->pixels,
+			      sw, sh, be->lut16);
+	surface_sync(out, DMA_BUF_SYNC_END | DMA_BUF_SYNC_WRITE);
+
+	flip_to(be, be->back);
+	be->back = (be->back + 1) % be->nscanout;
+	pace(be);
+
+	return 0;
+}
+
+int smol2d_setsource(void *backend_cntx, unsigned int w, unsigned int h)
+{
+	struct drm_backend *be = backend_cntx;
+
+	if (!be || !w || !h)
+		return -1;
+
+	/* only ever smaller, and only the case the stretch is written for */
+	if (w > be->mode.hdisplay || h > be->mode.vdisplay)
+		return -1;
+	if (be->cs != SMOL2D_CS_C8 || be->scanoutbpp != 16)
+		return -1;
+
+	if (w == be->mode.hdisplay && h == be->mode.vdisplay) {
+		be->scaling = false;
+		return 0;
+	}
+
+	tex_release(be, &be->backbuffer);
+	if (tex_init(be, &be->backbuffer, w, h)) {
+		/* leave the caller with the backbuffer it had */
+		if (!tex_init(be, &be->backbuffer, be->mode.hdisplay,
+			      be->mode.vdisplay))
+			be->backbuffer.builtin = true;
+		return -1;
+	}
+	be->backbuffer.builtin = true;
+	be->scaling = true;
+
+	printf("smol2d: %ux%u stretched to %ux%u\n", w, h, be->mode.hdisplay,
+	       be->mode.vdisplay);
+
+	return 0;
+}
+
 int smol2d_present(void *backend_cntx)
 {
 	struct drm_backend *be = backend_cntx;
@@ -1865,6 +1965,9 @@ int smol2d_present(void *backend_cntx)
 	/* never into the one the panel is reading */
 	if (!be->owned && be->nscanout > 1)
 		ring_wait(be, be->back);
+
+	if (be->scaling)
+		return present_scaled(be, out, frame);
 
 	if (be->cs == SMOL2D_CS_C8) {
 		surface_sync(out, DMA_BUF_SYNC_START | DMA_BUF_SYNC_WRITE);
@@ -1910,40 +2013,8 @@ int smol2d_present(void *backend_cntx)
 		surface_sync(out, DMA_BUF_SYNC_END | DMA_BUF_SYNC_WRITE);
 	}
 
-	/*
-	 * Whoever owns the display is the only one that can flip it. Owning it
-	 * here means waiting for the vertical blank and flipping; being handed a
-	 * ring means saying which buffer is finished and letting the owner flip
-	 * on the blank, which comes to the same thing a process away. Being
-	 * handed a single buffer means neither, and the frame is on the panel as
-	 * soon as it is written - in pieces, if anything is moving.
-	 */
-	if (be->owned) {
-		/*
-		 * A page flip already takes effect on the next blank, so
-		 * waiting for one before asking costs a whole refresh: the
-		 * flip goes in just after a blank and lands on the one after
-		 * that. Every frame then takes two refreshes however fast it
-		 * was drawn, and the rate quantises to half the panel's.
-		 *
-		 * Ask first, and wait only when the last flip has not landed
-		 * yet, which is the one case there is something to wait for.
-		 */
-		if (smoldrm_pageflip(be->card, be->crtc_id, out->buffer.fbid)) {
-			smoldrm_waitforvblank(be->card);
-
-			if (smoldrm_pageflip(be->card, be->crtc_id,
-					     out->buffer.fbid)) {
-				if (smoldrm_attachdumbbuffertocrtc(&out->buffer,
-								   be->conn_id,
-								   be->crtc_id,
-								   &be->mode))
-					return -1;
-			}
-		}
-	} else if (be->nscanout > 1) {
-		ring_show(be, be->back);
-	}
+	if (flip_to(be, be->back))
+		return -1;
 
 	be->back = (be->back + 1) % be->nscanout;
 	pace(be);
