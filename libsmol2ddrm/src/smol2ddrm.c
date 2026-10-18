@@ -1919,12 +1919,27 @@ int smol2d_present(void *backend_cntx)
 	 * soon as it is written - in pieces, if anything is moving.
 	 */
 	if (be->owned) {
-		smoldrm_waitforvblank(be->card);
-
+		/*
+		 * A page flip already takes effect on the next blank, so
+		 * waiting for one before asking costs a whole refresh: the
+		 * flip goes in just after a blank and lands on the one after
+		 * that. Every frame then takes two refreshes however fast it
+		 * was drawn, and the rate quantises to half the panel's.
+		 *
+		 * Ask first, and wait only when the last flip has not landed
+		 * yet, which is the one case there is something to wait for.
+		 */
 		if (smoldrm_pageflip(be->card, be->crtc_id, out->buffer.fbid)) {
-			if (smoldrm_attachdumbbuffertocrtc(&out->buffer, be->conn_id,
-							   be->crtc_id, &be->mode))
-				return -1;
+			smoldrm_waitforvblank(be->card);
+
+			if (smoldrm_pageflip(be->card, be->crtc_id,
+					     out->buffer.fbid)) {
+				if (smoldrm_attachdumbbuffertocrtc(&out->buffer,
+								   be->conn_id,
+								   be->crtc_id,
+								   &be->mode))
+					return -1;
+			}
 		}
 	} else if (be->nscanout > 1) {
 		ring_show(be, be->back);
