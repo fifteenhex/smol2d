@@ -27,6 +27,13 @@ struct sdl_backend {
 	Uint64 period;
 	Uint64 nextframe;
 	bool closing;
+
+	/* keys that have happened and not been asked for yet */
+	struct {
+		enum smol2d_key key;
+		int down;
+	} keys[32];
+	unsigned int head, tail;
 	struct show *show;
 };
 
@@ -277,7 +284,7 @@ int smol2d_tex_load(void *backend_cntx, struct smol2d_tex *tex, const uint8_t *p
 			   (size_t)sdltex->tex.w * be->bpp);
 
 	show_call(be->show, sdltex->surface, SHOW_LOAD, 0, 0,
-		  sdltex->tex.w, sdltex->tex.h, 0);
+		  sdltex->tex.w, sdltex->tex.h);
 
 	return 0;
 }
@@ -386,8 +393,8 @@ int smol2d_tex_clear(void *backend_cntx, struct smol2d_tex *tex, const struct sm
 				      pixel, be->mask);
 
 		SDL_UnlockSurface(sdltex->surface);
-		show_call(be->show, sdltex->surface, SHOW_CLEAR, rect.x, rect.y,
-			  (unsigned int)rect.w, (unsigned int)rect.h, pixel);
+		show_call(be->show, sdltex->surface, SHOW_MASK, rect.x, rect.y,
+			  (unsigned int)rect.w, (unsigned int)rect.h);
 		return 0;
 	}
 
@@ -395,7 +402,7 @@ int smol2d_tex_clear(void *backend_cntx, struct smol2d_tex *tex, const struct sm
 		return fail();
 
 	show_call(be->show, sdltex->surface, SHOW_CLEAR, rect.x, rect.y,
-		  (unsigned int)rect.w, (unsigned int)rect.h, pixel);
+		  (unsigned int)rect.w, (unsigned int)rect.h);
 	return 0;
 }
 
@@ -417,6 +424,85 @@ int smol2d_tex_setkey(void *backend_cntx, struct smol2d_tex *tex, int key)
 	return 0;
 }
 
+/*
+ * A source rectangle of nothing means the whole texture. Whatever it says, it
+ * has to be inside the texture: a pipeline that would read past the end of one
+ * is refused when it is made ready rather than when it runs.
+ */
+static int resolvefrom(struct smol2d_rect *to, const struct smol2d_rect *from,
+		       unsigned int w, unsigned int h)
+{
+	if (!from->w || !from->h) {
+		to->x = 0;
+		to->y = 0;
+		to->w = w;
+		to->h = h;
+		return 0;
+	}
+
+	if (from->x < 0 || from->y < 0 ||
+	    (unsigned int)from->x + from->w > w || (unsigned int)from->y + from->h > h)
+		return -1;
+
+	*to = *from;
+	return 0;
+}
+
+/* Read back rather than remembered, so setting a key later still takes */
+static int texkey(const struct sdl_tex *tex)
+{
+	Uint32 key;
+
+	if (!SDL_SurfaceHasColorKey(tex->surface) ||
+	    !SDL_GetSurfaceColorKey(tex->surface, &key))
+		return -1;
+
+	return (int)key;
+}
+
+/*
+ * A sprite with a flip on it: SDL has no flip in a blit, so that one is the
+ * header's general blit over the locked pixels, the way the pipeline does it.
+ */
+static int flippedblit(const struct sdl_backend *be, struct sdl_tex *dst,
+		       const struct sdl_tex *src, const struct smol2d_rect *from,
+		       int x, int y, unsigned int flip)
+{
+	if (!SDL_LockSurface(dst->surface))
+		return fail();
+
+	if (!SDL_LockSurface(src->surface)) {
+		SDL_UnlockSurface(dst->surface);
+		return fail();
+	}
+
+	if (be->bpp == 1)
+		smol2d_c8_blit_masked(dst->surface->pixels,
+				      (unsigned int)dst->surface->w,
+				      (unsigned int)dst->surface->h,
+				      (unsigned int)dst->surface->pitch,
+				      src->surface->pixels,
+				      (unsigned int)src->surface->pitch,
+				      (unsigned int)from->x, (unsigned int)from->y,
+				      from->w, from->h, x, y, texkey(src), flip,
+				      SMOL2D_ROP_COPY, NULL);
+	else
+		smol2d_px_blit_masked(dst->surface->pixels,
+				      (unsigned int)dst->surface->w,
+				      (unsigned int)dst->surface->h,
+				      (unsigned int)dst->surface->pitch,
+				      src->surface->pixels,
+				      (unsigned int)src->surface->pitch,
+				      (unsigned int)from->x, (unsigned int)from->y,
+				      from->w, from->h, be->bpp, x, y, texkey(src),
+				      flip, SMOL2D_ROP_COPY, NULL);
+
+	SDL_UnlockSurface(src->surface);
+	SDL_UnlockSurface(dst->surface);
+
+	return 0;
+}
+
 int smol2d_tex_renderto(void *backend_cntx, struct smol2d_tex *tex, struct smol2d_drawlist *drawlist)
 {
 	struct sdl_backend *be = backend_cntx;
@@ -428,26 +514,98 @@ int smol2d_tex_renderto(void *backend_cntx, struct smol2d_tex *tex, struct smol2
 
 	for (i = 0; i < drawlist->nsprites; i++) {
 		const struct smol2d_sprite *sprite = drawlist->sprites[i];
-		struct sdl_tex *from;
-		SDL_Rect dstrect;
+		struct sdl_tex *src;
+		struct smol2d_rect from;
+		SDL_Rect srcrect, dstrect;
 
 		if (!sprite || !sprite->tex)
 			continue;
 
-		from = (struct sdl_tex *)sprite->tex;
-		dstrect.x = (int)sprite->x;
-		dstrect.y = (int)sprite->y;
-		dstrect.w = from->surface->w;
-		dstrect.h = from->surface->h;
+		src = (struct sdl_tex *)sprite->tex;
 
-		if (!SDL_BlitSurface(from->surface, NULL, sdltex->surface, &dstrect))
+		if (resolvefrom(&from, &sprite->from, (unsigned int)src->surface->w,
+				(unsigned int)src->surface->h))
+			continue;
+
+		srcrect.x = from.x;
+		srcrect.y = from.y;
+		srcrect.w = (int)from.w;
+		srcrect.h = (int)from.h;
+		dstrect.x = sprite->x;
+		dstrect.y = sprite->y;
+		dstrect.w = (int)from.w;
+		dstrect.h = (int)from.h;
+
+		if (sprite->flip) {
+			if (flippedblit(be, sdltex, src, &from, sprite->x, sprite->y,
+					sprite->flip))
+				return -1;
+		} else if (!SDL_BlitSurface(src->surface, &srcrect, sdltex->surface,
+					    &dstrect)) {
 			return fail();
+		}
 
-		show_call(be->show, sdltex->surface, SHOW_BLIT, dstrect.x, dstrect.y,
-			  (unsigned int)dstrect.w, (unsigned int)dstrect.h, 0);
+		show_call(be->show, sdltex->surface, SHOW_BLIT, sprite->x, sprite->y,
+			  from.w, from.h);
 	}
 
 	return 0;
+}
+
+/* the few a game names, out of everything SDL can report */
+static enum smol2d_key whichkey(SDL_Keycode code)
+{
+	switch (code) {
+	case SDLK_SPACE:
+		return SMOL2D_KEY_SPACE;
+	case SDLK_UP:
+		return SMOL2D_KEY_UP;
+	case SDLK_DOWN:
+		return SMOL2D_KEY_DOWN;
+	case SDLK_LEFT:
+		return SMOL2D_KEY_LEFT;
+	case SDLK_RIGHT:
+		return SMOL2D_KEY_RIGHT;
+	case SDLK_RETURN:
+	case SDLK_KP_ENTER:
+		return SMOL2D_KEY_ENTER;
+	case SDLK_ESCAPE:
+		return SMOL2D_KEY_ESC;
+	case SDLK_LCTRL:
+	case SDLK_RCTRL:
+		return SMOL2D_KEY_CTRL;
+	case SDLK_LSHIFT:
+	case SDLK_RSHIFT:
+		return SMOL2D_KEY_SHIFT;
+	case SDLK_LALT:
+	case SDLK_RALT:
+		return SMOL2D_KEY_ALT;
+	case SDLK_TAB:
+		return SMOL2D_KEY_TAB;
+	case SDLK_Y:
+		return SMOL2D_KEY_Y;
+	case SDLK_N:
+		return SMOL2D_KEY_N;
+	default:
+		return SMOL2D_KEY_OTHER;
+	}
+}
+
+/*
+ * Events arrive when SDL feels like handing them over, which is not when the
+ * app asks, so they wait here until it does. The oldest goes first, and if the
+ * app is not keeping up the oldest is what gets dropped.
+ */
+static void remember(struct sdl_backend *be, const SDL_Event *event)
+{
+	unsigned int next = (be->head + 1) % SDL_arraysize(be->keys);
+
+	be->keys[be->head].key = whichkey(event->key.key);
+	be->keys[be->head].down = event->type == SDL_EVENT_KEY_DOWN;
+	be->head = next;
+
+	if (be->head == be->tail)
+		be->tail = (be->tail + 1) % SDL_arraysize(be->keys);
 }
 
 static bool takeevent(struct sdl_backend *be, const SDL_Event *event)
@@ -459,6 +617,11 @@ static bool takeevent(struct sdl_backend *be, const SDL_Event *event)
 	if (event->type == SDL_EVENT_QUIT ||
 	    event->type == SDL_EVENT_WINDOW_CLOSE_REQUESTED)
 		be->closing = true;
+
+	if (event->type != SDL_EVENT_KEY_DOWN && event->type != SDL_EVENT_KEY_UP)
+		return false;
+
+	remember(be, event);
 
 	if (event->type != SDL_EVENT_KEY_DOWN)
 		return false;
@@ -499,6 +662,12 @@ struct pipeline_op {
 	unsigned int stride;
 	unsigned int bpp;
 	const SDL_Surface *surface;	/* only so show can tell targets apart */
+
+	/* blits: where the source is and which part of it is wanted */
+	const struct sdl_tex *srctex;
+	const uint8_t *src;
+	unsigned int srcstride;
+	struct smol2d_rect from;
 };
 
 struct smol2d_pipeline {
@@ -534,11 +703,8 @@ int smol2d_pipeline_create(void *backend_cntx, const struct smol2d_op *ops,
 	for (i = 0; i < nops; i++) {
 		const struct sdl_tex *dst = (const struct sdl_tex *)ops[i].dst;
 
-		if (ops[i].type != SMOL2D_OP_FILL || !dst ||
-		    SDL_MUSTLOCK(dst->surface)) {
-			smol2d_pipeline_destroy(backend_cntx, p);
-			return -1;
-		}
+		if (!dst || SDL_MUSTLOCK(dst->surface))
+			goto err;
 
 		p->ready[i].pixels = dst->surface->pixels;
 		p->ready[i].w = (unsigned int)dst->surface->w;
@@ -546,10 +712,35 @@ int smol2d_pipeline_create(void *backend_cntx, const struct smol2d_op *ops,
 		p->ready[i].stride = (unsigned int)dst->surface->pitch;
 		p->ready[i].bpp = SDL_BYTESPERPIXEL(dst->surface->format);
 		p->ready[i].surface = dst->surface;
+
+		switch (ops[i].type) {
+		case SMOL2D_OP_FILL:
+			break;
+		case SMOL2D_OP_BLIT: {
+			const struct sdl_tex *src = (const struct sdl_tex *)ops[i].blit.src;
+
+			if (!src || SDL_MUSTLOCK(src->surface) ||
+			    resolvefrom(&p->ready[i].from, &ops[i].blit.from,
+					(unsigned int)src->surface->w,
+					(unsigned int)src->surface->h))
+				goto err;
+
+			p->ready[i].srctex = src;
+			p->ready[i].src = src->surface->pixels;
+			p->ready[i].srcstride = (unsigned int)src->surface->pitch;
+			break;
+		}
+		default:
+			goto err;
+		}
 	}
 
 	*pipeline = p;
 	return 0;
+
+err:
+	smol2d_pipeline_destroy(backend_cntx, p);
+	return -1;
 }
 
 struct smol2d_op *smol2d_pipeline_params(struct smol2d_pipeline *pipeline, unsigned int op)
@@ -573,28 +764,60 @@ int smol2d_pipeline_run(void *backend_cntx, struct smol2d_pipeline *pipeline)
 		const struct pipeline_op *ready = &pipeline->ready[i];
 		uint32_t pixel;
 
-		if (!op->fill.rect.w || !op->fill.rect.h)
-			continue;
+		switch (op->type) {
+		case SMOL2D_OP_FILL:
+			if (!op->fill.rect.w || !op->fill.rect.h)
+				continue;
 
-		pixel = smol2d_colour_pixel(be->cs, &op->fill.colour);
+			pixel = smol2d_colour_pixel(be->cs, &op->fill.colour);
 
-		if (ready->bpp == 1)
-			smol2d_c8_fill_masked(ready->pixels, ready->w, ready->h,
-					      ready->stride,
-					      op->fill.rect.x, op->fill.rect.y,
-					      op->fill.rect.w, op->fill.rect.h,
-					      (uint8_t)pixel, NULL);
-		else
-			smol2d_px_fill_masked(ready->pixels, ready->w, ready->h,
-					      ready->stride, ready->bpp,
-					      op->fill.rect.x, op->fill.rect.y,
-					      op->fill.rect.w, op->fill.rect.h,
-					      pixel, NULL);
+			if (ready->bpp == 1)
+				smol2d_c8_fill_masked(ready->pixels, ready->w,
+						      ready->h, ready->stride,
+						      op->fill.rect.x, op->fill.rect.y,
+						      op->fill.rect.w, op->fill.rect.h,
+						      (uint8_t)pixel, op->mask);
+			else
+				smol2d_px_fill_masked(ready->pixels, ready->w,
+						      ready->h, ready->stride,
+						      ready->bpp,
+						      op->fill.rect.x, op->fill.rect.y,
+						      op->fill.rect.w, op->fill.rect.h,
+						      pixel, op->mask);
 
-		if (be->show)
-			show_call(be->show, ready->surface, SHOW_FILL,
+			show_call(be->show, ready->surface,
+				  op->mask ? SHOW_MASK : SHOW_FILL,
 				  op->fill.rect.x, op->fill.rect.y,
-				  op->fill.rect.w, op->fill.rect.h, pixel);
+				  op->fill.rect.w, op->fill.rect.h);
+			break;
+
+		case SMOL2D_OP_BLIT:
+			if (ready->bpp == 1)
+				smol2d_c8_blit_masked(ready->pixels, ready->w,
+						      ready->h, ready->stride,
+						      ready->src, ready->srcstride,
+						      (unsigned int)ready->from.x,
+						      (unsigned int)ready->from.y,
+						      ready->from.w, ready->from.h,
+						      op->blit.x, op->blit.y,
+						      texkey(ready->srctex),
+						      op->blit.flip, op->rop, op->mask);
+			else
+				smol2d_px_blit_masked(ready->pixels, ready->w,
+						      ready->h, ready->stride,
+						      ready->src, ready->srcstride,
+						      (unsigned int)ready->from.x,
+						      (unsigned int)ready->from.y,
+						      ready->from.w, ready->from.h,
+						      ready->bpp, op->blit.x, op->blit.y,
+						      texkey(ready->srctex),
+						      op->blit.flip, op->rop, op->mask);
+
+			show_call(be->show, ready->surface,
+				  op->mask ? SHOW_MASK : SHOW_BLIT,
+				  op->blit.x, op->blit.y, ready->from.w, ready->from.h);
+			break;
+		}
 	}
 
 	return 0;
@@ -650,6 +873,25 @@ int smol2d_waitkey(void *backend_cntx, unsigned int timeout)
 	}
 
 	return 0;
+}
+
+int smol2d_getkey(void *backend_cntx, enum smol2d_key *key, int *down)
+{
+	struct sdl_backend *be = backend_cntx;
+
+	if (!be || !key || !down)
+		return -1;
+
+	drainevents(be);
+
+	if (be->tail == be->head)
+		return 0;
+
+	*key = be->keys[be->tail].key;
+	*down = be->keys[be->tail].down;
+	be->tail = (be->tail + 1) % SDL_arraysize(be->keys);
+
+	return 1;
 }
 
 uint64_t smol2d_getticks(void *backend_cntx)

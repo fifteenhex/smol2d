@@ -14,7 +14,8 @@
  * SMOL2D_SHOW=step:16		stop every 16 drawing calls
  * SMOL2D_SHOW_DELAY=<ms>	how long to hold each stop, 60 by default
  *
- * Space pauses, right arrow takes one step; neither reaches the app.
+ * Space pauses and the right arrow takes one step; d and o turn the damage and
+ * op boxes off and on. None of those four reach the app.
  */
 
 struct show;
@@ -24,6 +25,7 @@ enum show_kind {
 	SHOW_FILL,
 	SHOW_BLIT,
 	SHOW_LOAD,
+	SHOW_MASK,	/* went through a mask, so it covers far more than it moves */
 };
 
 /*
@@ -34,9 +36,9 @@ enum show_kind {
 struct show *show_open(SDL_Surface *target, bool (*pump)(void *cntx), void *cntx);
 void show_close(struct show *show);
 
-/* pixel is the raw pixel put down, in the target's format; 0 for a blit */
+/* What an op went over; what it changed is worked out by looking */
 void show_call(struct show *show, const SDL_Surface *dst, enum show_kind kind,
-	       int x, int y, unsigned int w, unsigned int h, uint32_t pixel);
+	       int x, int y, unsigned int w, unsigned int h);
 void show_present(struct show *show);
 
 /* True if the event was for show and the app should not hear about it */

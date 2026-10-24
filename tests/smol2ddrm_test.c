@@ -110,7 +110,7 @@ static int drawframe(void *be, enum smol2d_colourspace cs)
 	const struct smol2d_colour *cdot = cs == SMOL2D_CS_C8 ? &idot : &dot;
 	struct smol2d_tex *backbuffer = smol2d_getbackbuffer(be);
 	struct smol2d_tex *tex;
-	struct smol2d_sprite sprite;
+	struct smol2d_sprite sprite = { 0 };
 	struct smol2d_sprite *list[1] = { &sprite };
 	struct smol2d_drawlist drawlist = { .sprites = list, .nsprites = 1 };
 	struct smol2d_op op = { 0 };

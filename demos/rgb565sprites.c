@@ -88,7 +88,7 @@ int main(int argc, char **argv)
 	enum smol2d_colourspace cs = SMOL2D_CS_RGB565;
 	struct smol2d_pipeline *pipeline;
 	struct smol2d_tex *backbuffer, *tex[3];
-	struct smol2d_sprite sprites[NBALLS], *list[NBALLS];
+	struct smol2d_sprite sprites[NBALLS] = { 0 }, *list[NBALLS];
 	struct smol2d_drawlist drawlist = { .sprites = list, .nsprites = NBALLS };
 	struct smol2d_op ops[1 + NDOTS];
 	struct ball balls[NBALLS];

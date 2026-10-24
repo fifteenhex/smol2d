@@ -3,6 +3,7 @@
 
 #include <errno.h>
 #include <fcntl.h>
+#include <poll.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -20,6 +21,7 @@
 #include <smoldrm.h>
 #include <drm/drm_fourcc.h>
 #include <linux/dma-buf.h>
+#include <smolinput.h>
 
 #include <smol2d.h>
 
@@ -37,6 +39,26 @@
  * three of.
  */
 #define NBUFFERS	4
+
+/*
+ * What has changed since a scan-out buffer was last written. Each buffer keeps
+ * its own list: the one about to be written was last brought up to date a
+ * whole turn of the ring ago, so it needs everything drawn since then and not
+ * just this frame's worth. present() moves only those rectangles, which on a
+ * slow bus is most of the frame time, and tells the kernel the same list.
+ *
+ * The list is capped at what the kernel will take as damage in one go. When it
+ * fills up neighbouring rectangles are merged rather than the whole thing
+ * being given up on, so it stays bounded without falling back to the screen.
+ */
+#define MAXDAMAGE	DRM_MODE_FB_DIRTY_MAX_CLIPS
+
+struct damage {
+	struct smol2d_rect rects[MAXDAMAGE];
+	unsigned int n;
+	unsigned long area;
+	bool all;
+};
 
 struct drm_backend;
 static void ring_open(struct drm_backend *be);
@@ -101,6 +123,9 @@ struct drm_backend {
 	struct drm_tex scanout[NBUFFERS];
 	unsigned int nscanout;
 	unsigned int back;
+	struct damage damage[NBUFFERS];
+	/* the driver has no dirty handler, so stop telling it */
+	bool nodirty;
 #ifdef SMOL2D_HAVE_SMOLBUS
 	/*
 	 * When the display's owner hands over a ring rather than one buffer, it
@@ -134,6 +159,10 @@ struct drm_backend {
 	uint64_t start;
 	uint64_t period;
 	uint64_t nextframe;
+
+	/* the keyboard, if the machine has one; getkey() says nothing without */
+	struct smolinput_keyboard keyboard;
+	bool haskeyboard;
 
 	/*
 	 * A backbuffer smaller than the display, stretched on the way out.
@@ -209,6 +238,118 @@ static uint64_t now_ns(void)
 	return (uint64_t)ts.tv_sec * NSPERSEC + (uint64_t)ts.tv_nsec;
 }
 
+static void merge(struct smol2d_rect *into, const struct smol2d_rect *with)
+{
+	int x = into->x < with->x ? into->x : with->x;
+	int y = into->y < with->y ? into->y : with->y;
+	int right = into->x + (int)into->w;
+	int bottom = into->y + (int)into->h;
+
+	if (with->x + (int)with->w > right)
+		right = with->x + (int)with->w;
+	if (with->y + (int)with->h > bottom)
+		bottom = with->y + (int)with->h;
+
+	into->x = x;
+	into->y = y;
+	into->w = (unsigned int)(right - x);
+	into->h = (unsigned int)(bottom - y);
+}
+
+/*
+ * Fold the list down to at most want entries by merging runs of neighbours.
+ * Drawing tends to arrive in some sort of order, so neighbours in the list are
+ * usually neighbours on screen and the boxes stay tight. When it does not, the
+ * boxes swell to cover the gaps, which is what the running total is for.
+ */
+static void coalesce(struct damage *d, unsigned int want)
+{
+	unsigned int run, at, i;
+
+	if (d->n <= want)
+		return;
+
+	run = (d->n + want - 1) / want;
+
+	for (at = 0, i = 0; i < d->n; at++) {
+		unsigned int end = i + run < d->n ? i + run : d->n;
+
+		d->rects[at] = d->rects[i];
+		for (i++; i < end; i++)
+			merge(&d->rects[at], &d->rects[i]);
+	}
+
+	d->n = at;
+	d->area = 0;
+	for (i = 0; i < d->n; i++)
+		d->area += (unsigned long)d->rects[i].w * d->rects[i].h;
+}
+
+/* Every scan-out buffer has to hear: they all have to catch up eventually */
+static void damaged(struct drm_backend *be, const struct smol2d_tex *tex,
+		    int x, int y, unsigned int w, unsigned int h)
+{
+	struct smol2d_rect rect;
+	unsigned int i;
+
+	if (tex != &be->backbuffer.tex)
+		return;
+
+	/* the same clipping the fills do, so this is what really got painted */
+	if (!smol2d_rect_clip(&x, &y, &w, &h, be->backbuffer.tex.w,
+			      be->backbuffer.tex.h))
+		return;
+
+	rect.x = x;
+	rect.y = y;
+	rect.w = w;
+	rect.h = h;
+
+	for (i = 0; i < be->nscanout; i++) {
+		struct damage *d = &be->damage[i];
+
+		if (d->all)
+			continue;
+
+		if (d->n == MAXDAMAGE)
+			coalesce(d, MAXDAMAGE / 2);
+
+		d->rects[d->n++] = rect;
+		d->area += (unsigned long)w * h;
+
+		/*
+		 * Once the pieces add up to the screen there is nothing left to
+		 * save, and scattered drawing merges into boxes that cover more
+		 * than they hold, so stop counting and take the whole thing.
+		 */
+		if (d->area >= (unsigned long)be->backbuffer.tex.w *
+			       be->backbuffer.tex.h) {
+			d->all = true;
+			d->n = 0;
+			d->area = 0;
+		}
+	}
+}
+
+/* Something every buffer shows has changed: the palette, the way round */
+static void damage_all(struct drm_backend *be)
+{
+	unsigned int i;
+
+	for (i = 0; i < be->nscanout; i++) {
+		be->damage[i].all = true;
+		be->damage[i].n = 0;
+		be->damage[i].area = 0;
+	}
+}
+
+static void damage_reset(struct damage *d)
+{
+	d->n = 0;
+	d->area = 0;
+	d->all = false;
+}
+
 /*
  * The software paths. C8 goes through the C8 helpers it always has, so an
  * indexed session is the same code it was before there was anything else.
@@ -227,17 +368,69 @@ static void sw_fill(const struct drm_backend *be, struct drm_tex *dst,
 				      mask);
 }
 
+/*
+ * A rectangle from of src onto dst at x, y. The whole of a texture, the right
+ * way up, straight on, is a memcpy a row where there is no key, and that is
+ * what most sprites are, so it stays the plain blit; the rest - a frame out of
+ * a sheet, a flip, a raster op, a mask - is the general one.
+ */
 static void sw_blit(const struct drm_backend *be, struct drm_tex *dst,
-		    const struct drm_tex *src, unsigned int x, unsigned int y,
-		    int key)
+		    const struct drm_tex *src, const struct smol2d_rect *from,
+		    int x, int y, int key, unsigned int flip,
+		    enum smol2d_rop rop, const struct smol2d_mask *mask)
 {
+	if (!flip && rop == SMOL2D_ROP_COPY && !mask && x >= 0 && y >= 0 &&
+	    !from->x && !from->y && from->w == src->tex.w &&
+	    from->h == src->tex.h) {
+		if (be->bpp == 1)
+			smol2d_c8_blit(dst->pixels, dst->tex.w, dst->tex.h,
+				       src->pixels, src->tex.w, src->tex.h,
+				       (unsigned int)x, (unsigned int)y, key);
+		else
+			smol2d_px_blit(dst->pixels, dst->tex.w, dst->tex.h,
+				       dst->stride, src->pixels, src->tex.w,
+				       src->tex.h, src->stride, be->bpp,
+				       (unsigned int)x, (unsigned int)y, key);
+		return;
+	}
+
 	if (be->bpp == 1)
-		smol2d_c8_blit(dst->pixels, dst->tex.w, dst->tex.h,
-			       src->pixels, src->tex.w, src->tex.h, x, y, key);
+		smol2d_c8_blit_masked(dst->pixels, dst->tex.w, dst->tex.h,
+				      dst->stride, src->pixels, src->stride,
+				      (unsigned int)from->x, (unsigned int)from->y,
+				      from->w, from->h, x, y, key, flip, rop, mask);
 	else
-		smol2d_px_blit(dst->pixels, dst->tex.w, dst->tex.h, dst->stride,
-			       src->pixels, src->tex.w, src->tex.h, src->stride,
-			       be->bpp, x, y, key);
+		smol2d_px_blit_masked(dst->pixels, dst->tex.w, dst->tex.h,
+				      dst->stride, src->pixels, src->stride,
+				      (unsigned int)from->x, (unsigned int)from->y,
+				      from->w, from->h, be->bpp, x, y, key, flip,
+				      rop, mask);
+}
+
+/*
+ * A source rectangle of nothing means the whole texture. Whatever it says, it
+ * has to be inside the texture: a pipeline that would read past the end of one
+ * is refused when it is made ready rather than when it runs, and a sprite that
+ * would is left out.
+ */
+static int resolvefrom(struct smol2d_rect *to, const struct smol2d_rect *from,
+		       unsigned int w, unsigned int h)
+{
+	if (!from->w || !from->h) {
+		to->x = 0;
+		to->y = 0;
+		to->w = w;
+		to->h = h;
+		return 0;
+	}
+
+	if (from->x < 0 || from->y < 0 ||
+	    (unsigned int)from->x + from->w > w ||
+	    (unsigned int)from->y + from->h > h)
+		return -1;
+
+	*to = *from;
+	return 0;
 }
 
 /*
@@ -443,13 +636,20 @@ static void ge_replay(const struct drm_backend *be, const struct ge_batch *batch
 				op->rectfill.y1 - op->rectfill.y0 + 1,
 				smol2d_colour_pixel(be->cs, &colour), NULL);
 		} else if (op->op == MSTAR_GE_OP_BITBLT && batch->src) {
+			struct smol2d_rect from = {
+				.x = (int)op->bitblt.src_x0,
+				.y = (int)op->bitblt.src_y0,
+				.w = op->bitblt.dst_x1 - op->bitblt.dst_x0 + 1,
+				.h = op->bitblt.dst_y1 - op->bitblt.dst_y0 + 1,
+			};
 			int key = -1;
 
 			if (op->bitblt.flags & MSTAR_GE_BLIT_SRC_COLORKEY)
 				key = (int)op->bitblt.colorkey;
 
-			sw_blit(be, batch->dst, batch->src, op->bitblt.dst_x0,
-				op->bitblt.dst_y0, key);
+			sw_blit(be, batch->dst, batch->src, &from,
+				(int)op->bitblt.dst_x0, (int)op->bitblt.dst_y0,
+				key, 0, SMOL2D_ROP_COPY, NULL);
 		}
 	}
 }
@@ -516,11 +716,16 @@ static void ge_fill(struct drm_backend *be, struct ge_batch *batch,
 			       colour->chunky.b);
 }
 
-/* A blit of the top left w x h of src, already clipped to the destination */
+/*
+ * A blit of w x h of src from sx, sy, already clipped to the destination. The
+ * engine has flips of its own but no raster op and no mask, and what a flip
+ * does to a sprite clipped at the edge is not something to find out on the
+ * device, so those stay with the CPU.
+ */
 static void ge_blit(struct drm_backend *be, struct ge_batch *batch,
 		    struct drm_tex *dst, const struct drm_tex *src,
-		    unsigned int x, unsigned int y, unsigned int w,
-		    unsigned int h)
+		    unsigned int sx, unsigned int sy, unsigned int x,
+		    unsigned int y, unsigned int w, unsigned int h)
 {
 	struct mstar_ge_opdata *op = ge_batch_add(be, batch, src, dst);
 
@@ -530,11 +735,11 @@ static void ge_blit(struct drm_backend *be, struct ge_batch *batch,
 	 * raw source pixel to the engine as it is to us.
 	 */
 	if (src->key < 0)
-		libge_filljob_blit_copy(op, 0, 0, x, y, x + w - 1, y + h - 1,
+		libge_filljob_blit_copy(op, sx, sy, x, y, x + w - 1, y + h - 1,
 					MSTAR_GE_ROTATION_0);
 	else
-		libge_filljob_blit_colorkey(op, 0, 0, x, y, x + w - 1, y + h - 1,
-					    (uint32_t)src->key, true);
+		libge_filljob_blit_colorkey(op, sx, sy, x, y, x + w - 1,
+					    y + h - 1, (uint32_t)src->key, true);
 }
 
 /*
@@ -672,13 +877,15 @@ static inline void ge_fill(struct drm_backend *be, struct ge_batch *batch,
 
 static inline void ge_blit(struct drm_backend *be, struct ge_batch *batch,
 			   struct drm_tex *dst, const struct drm_tex *src,
-			   unsigned int x, unsigned int y, unsigned int w,
-			   unsigned int h)
+			   unsigned int sx, unsigned int sy, unsigned int x,
+			   unsigned int y, unsigned int w, unsigned int h)
 {
 	(void)be;
 	(void)batch;
 	(void)dst;
 	(void)src;
+	(void)sx;
+	(void)sy;
 	(void)x;
 	(void)y;
 	(void)w;
@@ -910,18 +1117,23 @@ static int scanout_create(struct drm_backend *be)
 	if (be->cs == SMOL2D_CS_C8) {
 		/*
 		 * An indexed scan-out buffer if the display can have one,
-		 * otherwise RGB565 and the palette applied by present(). C8 is
-		 * not universal: ADDFB fails with -EINVAL when no plane carries
-		 * the format, which is the case on the SigmaStar GOP, so the
-		 * failure is a fallback and not an error. Checked on the first
-		 * buffer and then kept to, so the two buffers can never end up
-		 * different formats.
+		 * otherwise RGB565 and the palette applied by present(), and
+		 * failing that XRGB8888 the same way. C8 is not universal:
+		 * ADDFB fails with -EINVAL when no plane carries the format,
+		 * which is the case on the SigmaStar GOP, and a virtio-gpu will
+		 * only make a 32bpp buffer, so the failures are fallbacks and
+		 * not errors. Checked on the first buffer and then kept to, so
+		 * the buffers can never end up different formats.
 		 */
 		if (scanout_init(be, &be->scanout[0], 8, DRM_FORMAT_C8)) {
 			fourcc = DRM_FORMAT_RGB565;
 			be->scanoutbpp = 16;
-			if (scanout_init(be, &be->scanout[0], 16, fourcc))
-				return -1;
+			if (scanout_init(be, &be->scanout[0], 16, fourcc)) {
+				fourcc = DRM_FORMAT_XRGB8888;
+				be->scanoutbpp = 32;
+				if (scanout_init(be, &be->scanout[0], 32, fourcc))
+					return -1;
+			}
 		}
 	} else if (scanout_init(be, &be->scanout[0], be->scanoutbpp, fourcc)) {
 		return -1;
@@ -1008,9 +1220,139 @@ static void surface_sync(const struct drm_tex *t, uint64_t flags)
 	ioctl(t->dmabuf, DMA_BUF_IOCTL_SYNC, &sync);
 }
 
+/*
+ * THE SEAT
+ *
+ * smolutils gives a logged in session a "seat": a directory of the device
+ * nodes that session may use, owned by whoever logged in. The nodes under /dev
+ * belong to root, so for anybody who is not root the seat is the only way to a
+ * card or a keyboard - and not being root is the normal case for something a
+ * person sat down and started. Without it, opening /dev/dri/card0 as a user
+ * gets EACCES and there is no display at all.
+ *
+ * SMOL_SEAT names the directory, and the nodes in it keep the names they have
+ * in /dev. None of this is required: with no seat the old paths are used,
+ * which is what a bare-metal or single-user setup wants.
+ */
+#define SMOL2D_SEAT_ENV		"SMOL_SEAT"
+#define SMOL2D_SEAT_PATH_MAX	128
+
+/* A node on the seat, if there is a seat and this is on it and we may use it */
+static const char *seatnode(char *buf, size_t len, const char *name)
+{
+	const char *seat = getenv(SMOL2D_SEAT_ENV);
+	int n;
+
+	/* set but empty is how a shell says "I did not mean anything by it" */
+	if (!seat || !seat[0])
+		return NULL;
+
+	n = snprintf(buf, len, "%s/%s", seat, name);
+	if (n < 0 || (size_t)n >= len)
+		return NULL;
+
+	if (access(buf, R_OK | W_OK))
+		return NULL;
+
+	return buf;
+}
+
+/*
+ * Which card to draw on: what SMOL2D_DRM_CARD says, else this session's seat,
+ * else nothing - and nothing means the caller's own default, which is right
+ * for a machine with no seats.
+ */
+static const char *findcard(char *buf, size_t len)
+{
+	const char *path = getenv("SMOL2D_DRM_CARD");
+	unsigned int i;
+
+	if (path && path[0])
+		return path;
+
+	/* Cards are numbered from zero and a seat rarely holds more than one */
+	for (i = 0; i < 4; i++) {
+		char name[16];
+
+		snprintf(name, sizeof(name), "card%u", i);
+		if (seatnode(buf, len, name))
+			return buf;
+	}
+
+	return NULL;
+}
+
+/*
+ * The best keyboard on the seat. smolinput does this walk itself, but it does
+ * it over /dev/input, which a seated session cannot open - so do the walk over
+ * the seat instead and hand smolinput the winner. The judging is still
+ * smolinput's; only the directory is ours, which is what keeps a seat whose
+ * first event device is a lid switch off the one with letters on it.
+ */
+static const char *seatkeyboard(char *buf, size_t len)
+{
+	char path[SMOL2D_SEAT_PATH_MAX];
+	int best = -1;
+	unsigned int i;
+
+	for (i = 0; i < SMOLINPUT_MAXDEVICES; i++) {
+		char name[16];
+		int fd, score;
+
+		snprintf(name, sizeof(name), "event%u", i);
+		if (!seatnode(path, sizeof(path), name))
+			continue;
+
+		fd = open(path, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
+		if (fd < 0)
+			continue;
+
+		score = smolinput_scorefd(fd);
+		close(fd);
+
+		/* scorefd says "not a keyboard" with a negative number */
+		if (score > best) {
+			best = score;
+			snprintf(buf, len, "%s", path);
+		}
+	}
+
+	return best >= 0 ? buf : NULL;
+}
+
+/*
+ * A keyboard, if this machine has one. SMOL2D_KEYBOARD names the device to
+ * take; failing that the seat's best, and failing that smolinput scores every
+ * /dev/input/event* and picks the winner.
+ *
+ * Not finding one is not a failure. Plenty of what draws here has nothing to
+ * type on, and getkey() answers "nothing happened" all day without a keyboard,
+ * so a demo that only watches the clock still runs.
+ */
+static void openkeyboard(struct drm_backend *be)
+{
+	char seat[SMOL2D_SEAT_PATH_MAX];
+	const char *path = getenv("SMOL2D_KEYBOARD");
+
+	/* set but empty is how a shell says "I did not mean anything by it" */
+	if (path && !path[0])
+		path = NULL;
+
+	if (!path)
+		path = seatkeyboard(seat, sizeof(seat));
+
+	be->haskeyboard = smolinput_open(&be->keyboard, path) == 0;
+
+	if (be->haskeyboard)
+		printf("smol2d: reading keys from %s\n", be->keyboard.name);
+}
+
 static void backend_destroy(struct drm_backend *be)
 {
 	unsigned int i;
+
+	if (be->haskeyboard)
+		smolinput_close(&be->keyboard);
 
 	ge_close(be);
 	tex_release(be, &be->backbuffer);
@@ -1030,6 +1372,7 @@ static void backend_destroy(struct drm_backend *be)
 static struct drm_backend *backend_new(enum smol2d_colourspace cs)
 {
 	struct drm_backend *be;
+	unsigned int i;
 
 	if (!smol2d_cs_bpp(cs))
 		return NULL;
@@ -1046,6 +1389,18 @@ static struct drm_backend *backend_new(enum smol2d_colourspace cs)
 #ifdef SMOL2D_HAVE_GE
 	be->ge.fd = -1;
 #endif
+
+	/*
+	 * Until the first smol2d_setpalette() an indexed frame put through the
+	 * lookup tables would come out black and look broken rather than empty,
+	 * so start on a grey ramp - which is what a CLUT nobody has written
+	 * looks like too.
+	 */
+	for (i = 0; i < 256; i++) {
+		be->lut16[i] = smol2d_rgb565((uint8_t)i, (uint8_t)i, (uint8_t)i);
+		be->lut32[i] = smol2d_argb8888(0xff, (uint8_t)i, (uint8_t)i,
+					       (uint8_t)i);
+	}
 
 	return be;
 }
@@ -1084,6 +1439,11 @@ static int backend_finish(struct drm_backend *be, void **backend_cntx)
 #endif
 	be->backbuffer.builtin = true;
 
+	/* none of the scan-out buffers has anything of ours in it yet */
+	damage_all(be);
+
+	openkeyboard(be);
+
 	if (noge)
 		printf("smol2d: drawing in software (%s)\n", noge);
 	else
@@ -1096,13 +1456,15 @@ static int backend_finish(struct drm_backend *be, void **backend_cntx)
 static int init_owned(void **backend_cntx, enum smol2d_colourspace cs)
 {
 	struct drm_mode_card_res __smoldrm_cleanup_resources res = { 0 };
+	char cardpath[SMOL2D_SEAT_PATH_MAX];
 	struct drm_backend *be;
 
 	be = backend_new(cs);
 	if (!be)
 		return -1;
 
-	be->card = smoldrm_open(getenv("SMOL2D_DRM_CARD"));
+	/* nothing from findcard() is smoldrm's own default */
+	be->card = smoldrm_open(findcard(cardpath, sizeof(cardpath)));
 	if (be->card < 0)
 		goto err;
 	be->owned = true;
@@ -1139,6 +1501,7 @@ int smol2d_init_surfaces(void **backend_cntx, enum smol2d_colourspace cs,
 			 const struct smol2d_surface *surfaces,
 			 unsigned int nsurfaces)
 {
+	char cardpath[SMOL2D_SEAT_PATH_MAX];
 	struct drm_backend *be;
 	const char *card;
 
@@ -1156,7 +1519,7 @@ int smol2d_init_surfaces(void **backend_cntx, enum smol2d_colourspace cs,
 	 * surfaces are plain memory and the engine, which cannot reach plain
 	 * memory, stays out of it: the usual software fallback.
 	 */
-	card = getenv("SMOL2D_DRM_CARD");
+	card = findcard(cardpath, sizeof(cardpath));
 	be->card = open(card ? card : "/dev/dri/card0", O_RDWR | O_CLOEXEC);
 
 	for (be->nscanout = 0; be->nscanout < nsurfaces; be->nscanout++)
@@ -1315,12 +1678,20 @@ int smol2d_setpalette(void *backend_cntx, const struct smol2d_palette *palette)
 	}
 
 	/*
-	 * With a 16bpp scan-out buffer the palette is ours to apply in present()
-	 * and the CRTC's CLUT is a gamma ramp over finished colours - loading the
-	 * palette into it would mangle them, so it is left alone. And a C8
-	 * surface of somebody else's has a CLUT that is theirs to load.
+	 * With a true colour scan-out buffer the palette is ours to apply in
+	 * present(), so it is baked into every buffer and they all have to be
+	 * done again - which is why a game that flashes the palette is the
+	 * expensive case here and free on real C8. The CRTC's CLUT is then a
+	 * gamma ramp over finished colours - loading the palette into it would
+	 * mangle them, so it is left alone.
 	 */
-	if (be->scanoutbpp != 8 || !be->owned)
+	if (be->scanoutbpp != 8) {
+		damage_all(be);
+		return 0;
+	}
+
+	/* a C8 surface of somebody else's has a CLUT that is theirs to load */
+	if (!be->owned)
 		return 0;
 
 	return smoldrm_setclut(be->card, be->crtc_id, &clut) ? -1 : 0;
@@ -1343,6 +1714,9 @@ int smol2d_setrotation(void *backend_cntx, unsigned int degrees)
 	default:
 		return -1;
 	}
+
+	/* every buffer is now the wrong way round */
+	damage_all(be);
 
 	return 0;
 }
@@ -1402,6 +1776,7 @@ int smol2d_tex_load(void *backend_cntx, struct smol2d_tex *tex, const uint8_t *p
 	smol2d_px_copy(drmtex->pixels, drmtex->stride, pixels,
 		       drmtex->tex.w * be->bpp, drmtex->tex.w, drmtex->tex.h,
 		       be->bpp);
+	damaged(be, tex, 0, 0, drmtex->tex.w, drmtex->tex.h);
 
 	return 0;
 }
@@ -1493,6 +1868,7 @@ int smol2d_tex_clear(void *backend_cntx, struct smol2d_tex *tex, const struct sm
 	if (!be->hasclip && !be->mask && be->bpp == 1 &&
 	    drmtex->stride == drmtex->tex.w) {
 		memset(drmtex->pixels, (int)pixel, (size_t)w * h);
+		damaged(be, tex, 0, 0, w, h);
 		return 0;
 	}
 
@@ -1504,6 +1880,9 @@ int smol2d_tex_clear(void *backend_cntx, struct smol2d_tex *tex, const struct sm
 		if (!smol2d_rect_clip(&x, &y, &w, &h, drmtex->tex.w, drmtex->tex.h))
 			return 0;
 	}
+
+	/* what the mask lets through is somewhere in here */
+	damaged(be, tex, x, y, w, h);
 
 	/* the engine has no mask; a masked clear is the CPU's */
 	if (!be->mask && ge_usable(be, NULL, drmtex, w, h)) {
@@ -1547,29 +1926,40 @@ int smol2d_tex_renderto(void *backend_cntx, struct smol2d_tex *tex, struct smol2
 
 	for (i = 0; i < drawlist->nsprites; i++) {
 		const struct smol2d_sprite *sprite = drawlist->sprites[i];
-		const struct drm_tex *from;
+		const struct drm_tex *src;
+		struct smol2d_rect from;
+		int x, y;
 		unsigned int w, h;
 
 		if (!sprite || !sprite->tex)
 			continue;
 
-		from = (const struct drm_tex *)sprite->tex;
+		src = (const struct drm_tex *)sprite->tex;
 
-		if (sprite->x >= drmtex->tex.w || sprite->y >= drmtex->tex.h)
+		if (resolvefrom(&from, &sprite->from, src->tex.w, src->tex.h))
 			continue;
 
-		w = from->tex.w < drmtex->tex.w - sprite->x ? from->tex.w :
-							      drmtex->tex.w - sprite->x;
-		h = from->tex.h < drmtex->tex.h - sprite->y ? from->tex.h :
-							      drmtex->tex.h - sprite->y;
+		/* the part of it that lands, which is also the damage */
+		x = sprite->x;
+		y = sprite->y;
+		w = from.w;
+		h = from.h;
+		if (!smol2d_rect_clip(&x, &y, &w, &h, drmtex->tex.w, drmtex->tex.h))
+			continue;
 
-		if (ge_reaches(be, from, drmtex)) {
-			ge_blit(be, &batch, drmtex, from, sprite->x, sprite->y, w, h);
+		damaged(be, tex, x, y, w, h);
+
+		if (!sprite->flip && ge_reaches(be, src, drmtex)) {
+			ge_blit(be, &batch, drmtex, src,
+				(unsigned int)(from.x + (x - sprite->x)),
+				(unsigned int)(from.y + (y - sprite->y)),
+				(unsigned int)x, (unsigned int)y, w, h);
 			continue;
 		}
 
 		ge_flush(be, &batch);
-		sw_blit(be, drmtex, from, sprite->x, sprite->y, from->key);
+		sw_blit(be, drmtex, src, &from, sprite->x, sprite->y, src->key,
+			sprite->flip, SMOL2D_ROP_COPY, NULL);
 	}
 
 	ge_flush(be, &batch);
@@ -1577,12 +1967,86 @@ int smol2d_tex_renderto(void *backend_cntx, struct smol2d_tex *tex, struct smol2
 	return 0;
 }
 
-/* stub */
+/* the few a game names, out of the hundreds an input device can send */
+static enum smol2d_key whichkey(uint16_t code)
+{
+	switch (code) {
+	case KEY_SPACE:
+		return SMOL2D_KEY_SPACE;
+	case KEY_UP:
+		return SMOL2D_KEY_UP;
+	case KEY_DOWN:
+		return SMOL2D_KEY_DOWN;
+	case KEY_LEFT:
+		return SMOL2D_KEY_LEFT;
+	case KEY_RIGHT:
+		return SMOL2D_KEY_RIGHT;
+	case KEY_ENTER:
+	case KEY_KPENTER:
+		return SMOL2D_KEY_ENTER;
+	case KEY_ESC:
+		return SMOL2D_KEY_ESC;
+	case KEY_LEFTCTRL:
+	case KEY_RIGHTCTRL:
+		return SMOL2D_KEY_CTRL;
+	case KEY_LEFTSHIFT:
+	case KEY_RIGHTSHIFT:
+		return SMOL2D_KEY_SHIFT;
+	case KEY_LEFTALT:
+	case KEY_RIGHTALT:
+		return SMOL2D_KEY_ALT;
+	case KEY_TAB:
+		return SMOL2D_KEY_TAB;
+	case KEY_Y:
+		return SMOL2D_KEY_Y;
+	case KEY_N:
+		return SMOL2D_KEY_N;
+	default:
+		return SMOL2D_KEY_OTHER;
+	}
+}
+
+int smol2d_getkey(void *backend_cntx, enum smol2d_key *key, int *down)
+{
+	struct drm_backend *be = backend_cntx;
+	struct smolinput_key got;
+	int ret;
+
+	if (!be || !key || !down)
+		return -1;
+
+	if (!be->haskeyboard)
+		return 0;
+
+	ret = smolinput_readkey(&be->keyboard, &got);
+	if (ret <= 0)
+		return ret;
+
+	/* a key that repeats has not been let go, so it is still down */
+	*key = whichkey(got.code);
+	*down = got.state != SMOLINPUT_RELEASED;
+
+	return 1;
+}
+
 int smol2d_waitkey(void *backend_cntx, unsigned int timeout)
 {
-	(void)timeout;
+	struct drm_backend *be = backend_cntx;
+	struct smolinput_key got;
+	int ret;
 
-	return backend_cntx ? 0 : -1;
+	if (!be)
+		return -1;
+
+	if (!be->haskeyboard)
+		return 0;
+
+	ret = smolinput_waitkey(&be->keyboard, &got, (int)timeout);
+	if (ret <= 0)
+		return ret;
+
+	/* only a press counts; letting go of the key that got here does not */
+	return got.state == SMOLINPUT_PRESSED;
 }
 
 uint64_t smol2d_getticks(void *backend_cntx)
@@ -1633,12 +2097,15 @@ static void pace(struct drm_backend *be)
 
 /*
  * A made ready pipeline. The op list is copied in and what the backend can
- * settle in advance is settled here: which surface each op draws into. Running
- * it does none of that again, so a frame costs the dynamic fields the caller
- * wrote and the paint itself.
+ * settle in advance is settled here: which surface each op draws into, and for
+ * a blit which surface it reads and which part of it. Running it does none of
+ * that again, so a frame costs the dynamic fields the caller wrote and the
+ * paint itself.
  */
 struct pipeline_op {
 	struct drm_tex *dst;
+	const struct drm_tex *src;
+	struct smol2d_rect from;
 };
 
 struct smol2d_pipeline {
@@ -1673,17 +2140,33 @@ int smol2d_pipeline_create(void *backend_cntx, const struct smol2d_op *ops,
 
 	for (i = 0; i < nops; i++) {
 		struct drm_tex *dst = (struct drm_tex *)ops[i].dst;
+		const struct drm_tex *src = (const struct drm_tex *)ops[i].blit.src;
 
-		if (ops[i].type != SMOL2D_OP_FILL || !dst) {
-			smol2d_pipeline_destroy(backend_cntx, p);
-			return -1;
-		}
+		if (!dst)
+			goto err;
 
 		p->ready[i].dst = dst;
+
+		switch (ops[i].type) {
+		case SMOL2D_OP_FILL:
+			break;
+		case SMOL2D_OP_BLIT:
+			if (!src || resolvefrom(&p->ready[i].from, &ops[i].blit.from,
+						src->tex.w, src->tex.h))
+				goto err;
+			p->ready[i].src = src;
+			break;
+		default:
+			goto err;
+		}
 	}
 
 	*pipeline = p;
 	return 0;
+
+err:
+	smol2d_pipeline_destroy(backend_cntx, p);
+	return -1;
 }
 
 struct smol2d_op *smol2d_pipeline_params(struct smol2d_pipeline *pipeline, unsigned int op)
@@ -1705,9 +2188,22 @@ int smol2d_pipeline_run(void *backend_cntx, struct smol2d_pipeline *pipeline)
 
 	for (i = 0; i < pipeline->nops; i++) {
 		const struct smol2d_op *op = &pipeline->ops[i];
-		struct drm_tex *dst = pipeline->ready[i].dst;
-		int x = op->fill.rect.x, y = op->fill.rect.y;
-		unsigned int w = op->fill.rect.w, h = op->fill.rect.h;
+		const struct pipeline_op *ready = &pipeline->ready[i];
+		struct drm_tex *dst = ready->dst;
+		int x, y;
+		unsigned int w, h;
+
+		if (op->type == SMOL2D_OP_FILL) {
+			x = op->fill.rect.x;
+			y = op->fill.rect.y;
+			w = op->fill.rect.w;
+			h = op->fill.rect.h;
+		} else {
+			x = op->blit.x;
+			y = op->blit.y;
+			w = ready->from.w;
+			h = ready->from.h;
+		}
 
 		if (!w || !h)
 			continue;
@@ -1715,15 +2211,37 @@ int smol2d_pipeline_run(void *backend_cntx, struct smol2d_pipeline *pipeline)
 		if (!smol2d_rect_clip(&x, &y, &w, &h, dst->tex.w, dst->tex.h))
 			continue;
 
-		if (ge_usable(be, NULL, dst, w, h)) {
-			ge_fill(be, &batch, dst, (unsigned int)x, (unsigned int)y,
-				w, h, &op->fill.colour);
+		/* what the mask or the key let through is somewhere in here */
+		damaged(be, op->dst, x, y, w, h);
+
+		if (op->type == SMOL2D_OP_FILL) {
+			/* the engine has no mask; a masked fill is the CPU's */
+			if (!op->mask && ge_usable(be, NULL, dst, w, h)) {
+				ge_fill(be, &batch, dst, (unsigned int)x,
+					(unsigned int)y, w, h, &op->fill.colour);
+				continue;
+			}
+
+			ge_flush(be, &batch);
+			sw_fill(be, dst, x, y, w, h,
+				smol2d_colour_pixel(be->cs, &op->fill.colour),
+				op->mask);
+			continue;
+		}
+
+		/* and a copy straight on is all it does of a blit */
+		if (!op->mask && !op->blit.flip && op->rop == SMOL2D_ROP_COPY &&
+		    ge_reaches(be, ready->src, dst)) {
+			ge_blit(be, &batch, dst, ready->src,
+				(unsigned int)(ready->from.x + (x - op->blit.x)),
+				(unsigned int)(ready->from.y + (y - op->blit.y)),
+				(unsigned int)x, (unsigned int)y, w, h);
 			continue;
 		}
 
 		ge_flush(be, &batch);
-		sw_fill(be, dst, x, y, w, h,
-			smol2d_colour_pixel(be->cs, &op->fill.colour), NULL);
+		sw_blit(be, dst, ready->src, &ready->from, op->blit.x, op->blit.y,
+			ready->src->key, op->blit.flip, op->rop, op->mask);
 	}
 
 	ge_flush(be, &batch);
@@ -1972,7 +2490,9 @@ static int flip_to(struct drm_backend *be, unsigned int index)
 /*
  * A frame smaller than the display, stretched on the way out: nearest
  * neighbour, the palette applied in the same pass, into the scan-out buffer
- * the panel is not reading, and then a flip.
+ * the panel is not reading. The whole frame every time: a stretched rectangle
+ * does not land on whole pixels, and the pass is the one a software renderer
+ * asked for to make everything else cheap.
  */
 static int present_scaled(struct drm_backend *be, struct drm_tex *out,
 			  const struct drm_tex *frame)
@@ -1996,10 +2516,6 @@ static int present_scaled(struct drm_backend *be, struct drm_tex *out,
 			       be->scanout_phys[be->back], dw, dh,
 			       out->stride, dh)) {
 			veu_wait(be->veu);
-			flip_to(be, be->back);
-			be->back = (be->back + 1) % be->nscanout;
-			pace(be);
-
 			return 0;
 		}
 
@@ -2012,10 +2528,6 @@ static int present_scaled(struct drm_backend *be, struct drm_tex *out,
 	smol2d_c8_scale_lut16(out->pixels, out->stride, dw, dh, frame->pixels,
 			      sw, sh, be->lut16);
 	surface_sync(out, DMA_BUF_SYNC_END | DMA_BUF_SYNC_WRITE);
-
-	flip_to(be, be->back);
-	be->back = (be->back + 1) % be->nscanout;
-	pace(be);
 
 	return 0;
 }
@@ -2049,6 +2561,7 @@ int smol2d_setsource(void *backend_cntx, unsigned int w, unsigned int h)
 	}
 	be->backbuffer.builtin = true;
 	be->scaling = true;
+	damage_all(be);
 
 	veu_setup(be);
 
@@ -2063,25 +2576,10 @@ int smol2d_setsource(void *backend_cntx, unsigned int w, unsigned int h)
 	return 0;
 }
 
-int smol2d_present(void *backend_cntx)
+/* The whole frame onto a scan-out buffer, turned round if it is to be */
+static void present_whole(struct drm_backend *be, struct drm_tex *out,
+			  const struct drm_tex *frame)
 {
-	struct drm_backend *be = backend_cntx;
-	struct drm_tex *out;
-	const struct drm_tex *frame;
-
-	if (!be)
-		return -1;
-
-	out = &be->scanout[be->back];
-	frame = &be->backbuffer;
-
-	/* never into the one the panel is reading */
-	if (!be->owned && be->nscanout > 1)
-		ring_wait(be, be->back);
-
-	if (be->scaling)
-		return present_scaled(be, out, frame);
-
 	if (be->cs == SMOL2D_CS_C8) {
 		surface_sync(out, DMA_BUF_SYNC_START | DMA_BUF_SYNC_WRITE);
 
@@ -2125,6 +2623,117 @@ int smol2d_present(void *backend_cntx)
 				       be->bpp);
 		surface_sync(out, DMA_BUF_SYNC_END | DMA_BUF_SYNC_WRITE);
 	}
+}
+
+/*
+ * Only what changed goes over, which on a slow bus is most of the frame time.
+ * The right way up only: a turned frame reads backwards a pixel at a time
+ * whatever is copied, and the engine, where there is one, moves the whole
+ * frame in less time than the CPU takes to decide not to.
+ */
+static void present_rects(struct drm_backend *be, struct drm_tex *out,
+			  const struct drm_tex *frame, const struct damage *d)
+{
+	unsigned int i;
+
+	surface_sync(out, DMA_BUF_SYNC_START | DMA_BUF_SYNC_WRITE);
+
+	for (i = 0; i < d->n; i++) {
+		const struct smol2d_rect *r = &d->rects[i];
+		const uint8_t *from = frame->pixels + (size_t)r->y * frame->stride +
+				      (size_t)r->x * be->bpp;
+		uint8_t *to = out->pixels + (size_t)r->y * out->stride +
+			      (size_t)r->x * (be->scanoutbpp / 8);
+
+		if (be->cs == SMOL2D_CS_C8 && be->scanoutbpp == 16)
+			smol2d_c8_expand16(to, out->stride, from, frame->stride,
+					   r->w, r->h, be->lut16);
+		else if (be->cs == SMOL2D_CS_C8 && be->scanoutbpp == 32)
+			smol2d_c8_expand32(to, out->stride, from, frame->stride,
+					   r->w, r->h, be->lut32);
+		else if (be->cs == SMOL2D_CS_RGB565 && be->scanoutbpp == 32)
+			smol2d_rgb565_copy_argb32(to, out->stride,
+						  (const uint16_t *)from,
+						  frame->stride, r->w, r->h,
+						  false);
+		else
+			smol2d_px_copy(to, out->stride, from, frame->stride,
+				       r->w, r->h, be->bpp);
+	}
+
+	surface_sync(out, DMA_BUF_SYNC_END | DMA_BUF_SYNC_WRITE);
+}
+
+/*
+ * Hand the kernel the same rectangles. Drivers that keep the screen in their
+ * own memory copy only these instead of the lot; the ones that scan out of our
+ * buffer directly have no dirty handler at all and the ioctl comes back as
+ * ENOSYS, so ask once and take the answer. Only for a framebuffer of ours: a
+ * surface somebody else owns is theirs to report.
+ */
+static void hint(struct drm_backend *be, const struct drm_tex *out,
+		 const struct damage *d)
+{
+	struct drm_clip_rect clips[MAXDAMAGE];
+	unsigned int i, n;
+
+	if (!be->owned || be->nodirty || (!d->n && !d->all))
+		return;
+
+	if (d->all) {
+		clips[0].x1 = 0;
+		clips[0].y1 = 0;
+		clips[0].x2 = (unsigned short)out->tex.w;
+		clips[0].y2 = (unsigned short)out->tex.h;
+		n = 1;
+	} else {
+		for (i = 0; i < d->n; i++) {
+			const struct smol2d_rect *r = &d->rects[i];
+
+			clips[i].x1 = (unsigned short)r->x;
+			clips[i].y1 = (unsigned short)r->y;
+			clips[i].x2 = (unsigned short)(r->x + (int)r->w);
+			clips[i].y2 = (unsigned short)(r->y + (int)r->h);
+		}
+		n = d->n;
+	}
+
+	if (smoldrm_dirtyfb(be->card, out->buffer.fbid, clips, n))
+		be->nodirty = true;
+}
+
+int smol2d_present(void *backend_cntx)
+{
+	struct drm_backend *be = backend_cntx;
+	struct drm_tex *out;
+	const struct drm_tex *frame;
+	struct damage *d;
+
+	if (!be)
+		return -1;
+
+	out = &be->scanout[be->back];
+	frame = &be->backbuffer;
+	d = &be->damage[be->back];
+
+	/* never into the one the panel is reading */
+	if (!be->owned && be->nscanout > 1)
+		ring_wait(be, be->back);
+
+	/*
+	 * Nothing drawn since this buffer was last written means it already
+	 * holds the frame; the flip still happens, so the pacing does too.
+	 */
+	if (be->scaling)
+		present_scaled(be, out, frame);
+	else if (d->all || be->rot180 || ge_reaches(be, frame, out))
+		present_whole(be, out, frame);
+	else if (d->n)
+		present_rects(be, out, frame, d);
+
+	if (!be->scaling)
+		hint(be, out, d);
+	damage_reset(d);
 
 	if (flip_to(be, be->back))
 		return -1;

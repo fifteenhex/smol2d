@@ -33,6 +33,17 @@ backend is the software paths.
     SMOL2D_NOGE=1             software only, for comparing
     SMOL2D_GE_MIN_PIXELS=n    fills smaller than n pixels stay on the CPU (4096)
 
+## Keys on the DRM backend
+
+The DRM backend reads a Linux input device through smolinput (a submodule),
+and `smol2d_getkey()` hands out the few keys a game names. Without a keyboard
+it says nothing happened, so a demo that only watches the clock still runs.
+
+    SMOL2D_KEYBOARD=/dev/input/eventN  the device to read, else the best one found
+    SMOL2D_DRM_CARD=/dev/dri/cardN     the card to draw on
+    SMOL_SEAT=<dir>                    a seat (smolutils): the card and the
+                                       keyboard are looked for in there first
+
 ## Drawing into somebody else's surface
 
 Only one process can be DRM master. When a daemon owns the display it can
@@ -55,15 +66,24 @@ now, so a frame may tear.
 ## Watching a frame get built
 
 The SDL backend can open a second window showing how a frame is drawn: the
-screen as it stands on the left, everything the frame has touched on the right,
-in the colours it put down, with the counters underneath.
+screen as it stands on the left, and on the right what the frame changed, in
+the colours it put down, marked up with what it cost.
 
     SMOL2D_SHOW=1           keep up with the app, a look at each finished frame
     SMOL2D_SHOW=step        stop after every drawing call
     SMOL2D_SHOW=step:16     stop every 16 drawing calls
     SMOL2D_SHOW_DELAY=<ms>  how long to hold each stop, 60 by default
 
-Space pauses and the right arrow takes one step; neither reaches the app.
+    yellow  what each op went over
+    cyan    the same, for an op that went through a mask
+    red     the damage, as the drm backend would work it out and report it
+
+The three are rarely the same size, which is the point of showing them: a fill
+through a mask goes over the whole clip, changes a handful of pixels, and gets
+reported as damage covering everything.
+
+Space pauses, the right arrow takes one step, d and o turn the damage and op
+boxes off and on. None of those reach the app.
 
 Stepping through a frame takes far longer than the frame is meant to last, so
 while show is on the app is given one frame period per frame it presents rather

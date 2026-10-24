@@ -1,9 +1,10 @@
 include ../toolchain.mk
 include ../nolibc.mk
 
-# smoldrm is a submodule with warnings of its own; -isystem keeps them out of
-# the way so that a warning in this backend is one worth reading.
-CFLAGS += -I../include -isystem ../smoldrm -O2 -Wall -Wextra
+# smoldrm and smolinput are submodules with warnings of their own; -isystem
+# keeps them out of the way so that a warning in this backend is one worth
+# reading.
+CFLAGS += -I../include -isystem ../smoldrm -isystem ../smolinput -O2 -Wall -Wextra
 
 # The 2D engine: libge, checked out next door or wherever LIBGEDIR says, is
 # built into the backend. Without it the backend is the software paths only,
@@ -45,7 +46,8 @@ all: $(ARCHIVES)
 libsmol2ddrm.a: $(OBJS)
 	$(AR) rcs $@ $^
 
-src/smol2ddrm.o: src/smol2ddrm.c ../smoldrm/smoldrm.h ../include/smol2d.h src/veu.h
+src/smol2ddrm.o: src/smol2ddrm.c ../smoldrm/smoldrm.h ../smolinput/smolinput.h \
+		../include/smol2d.h src/veu.h
 
 src/veu.o: src/veu.c src/veu.h
 
@@ -55,7 +57,8 @@ src/libge.o: $(LIBGEDIR)/libge.c $(LIBGEDIR)/libge.h $(LIBGEDIR)/mstar_ge.h
 $(NOLIBC_ARCHIVE): $(NOLIBC_OBJS)
 	$(AR) rcs $@ $^
 
-src/smol2ddrm_nolibc.o: src/smol2ddrm.c ../smoldrm/smoldrm.h ../include/smol2d.h src/veu.h
+src/smol2ddrm_nolibc.o: src/smol2ddrm.c ../smoldrm/smoldrm.h ../smolinput/smolinput.h \
+		../include/smol2d.h src/veu.h
 	$(CC) $(NOLIBC_CFLAGS) $(CFLAGS) -c -o $@ $<
 
 src/veu_nolibc.o: src/veu.c src/veu.h
