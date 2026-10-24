@@ -126,6 +126,18 @@ struct drm_backend {
 	struct damage damage[NBUFFERS];
 	/* the driver has no dirty handler, so stop telling it */
 	bool nodirty;
+	/*
+	 * Which scan-out buffer the panel is reading, and whether flipping is
+	 * still on. A driver that refuses to flip used to get a modeset a
+	 * frame, which on e17 is a tenth of a second whether or not anything
+	 * was drawn; now the first refusal is the last one asked for, and from
+	 * then on the frame goes into the buffer on the panel and tears, which
+	 * is what every machine did before page flipping existed.
+	 */
+	unsigned int front;
+	bool noflip;
+	bool novblank;
+	bool verbose;
 #ifdef SMOL2D_HAVE_SMOLBUS
 	/*
 	 * When the display's owner hands over a ring rather than one buffer, it
@@ -1483,9 +1495,26 @@ static int init_owned(void **backend_cntx, enum smol2d_colourspace cs)
 		goto err;
 
 	be->back = 1;
+	be->front = 0;
+
+	/*
+	 * Knobs for working out where a present goes on hardware that cannot be
+	 * watched any other way. Waiting for the vblank and flipping are the
+	 * two things it does besides the copy, and each can be turned off on
+	 * its own, so the difference says which one costs.
+	 */
+	be->noflip = getenv("SMOL2D_DRM_NOFLIP") != NULL;
+	be->novblank = getenv("SMOL2D_DRM_NOVBLANK") != NULL;
+	be->verbose = getenv("SMOL2D_DRM_VERBOSE") != NULL;
+	if (be->noflip)
+		be->back = be->front;
 
 	printf("smol2d: owning the display, %ux%u\n", be->mode.hdisplay,
 	       be->mode.vdisplay);
+	if (be->verbose)
+		printf("smol2d: %uHz, %u buffers, flipping %s, vblank wait %s\n",
+		       be->mode.vrefresh, be->nscanout,
+		       be->noflip ? "off" : "on", be->novblank ? "off" : "on");
 
 	if (backend_finish(be, backend_cntx))
 		goto err;
@@ -1867,7 +1896,7 @@ int smol2d_tex_clear(void *backend_cntx, struct smol2d_tex *tex, const struct sm
 	/* the whole of a byte a pixel surface is one memset */
 	if (!be->hasclip && !be->mask && be->bpp == 1 &&
 	    drmtex->stride == drmtex->tex.w) {
-		memset(drmtex->pixels, (int)pixel, (size_t)w * h);
+		smol2d_c8_set(drmtex->pixels, (uint8_t)pixel, w * h);
 		damaged(be, tex, 0, 0, w, h);
 		return 0;
 	}
@@ -2464,6 +2493,16 @@ static void veu_teardown(struct drm_backend *be) { (void) be; }
  * and wait only when the last flip has not landed yet, which is the one case
  * there is something to wait for.
  */
+static void nomoreflipping(struct drm_backend *be)
+{
+	be->noflip = true;
+	be->back = be->front;
+
+	printf("smol2d: this driver will not page flip, so drawing straight into\n"
+	       "smol2d: the buffer on screen from now on. Expect tearing, not a\n"
+	       "smol2d: modeset a frame.\n");
+}
+
 static int flip_to(struct drm_backend *be, unsigned int index)
 {
 	struct drm_tex *out = &be->scanout[index];
@@ -2474,16 +2513,32 @@ static int flip_to(struct drm_backend *be, unsigned int index)
 		return 0;
 	}
 
-	if (smoldrm_pageflip(be->card, be->crtc_id, out->buffer.fbid)) {
-		smoldrm_waitforvblank(be->card);
+	/* the frame went into the buffer on the panel; there is nothing to do */
+	if (be->noflip)
+		return 0;
 
-		if (smoldrm_pageflip(be->card, be->crtc_id, out->buffer.fbid))
-			return smoldrm_attachdumbbuffertocrtc(&out->buffer,
-							      be->conn_id,
-							      be->crtc_id,
-							      &be->mode);
+	if (smoldrm_pageflip(be->card, be->crtc_id, out->buffer.fbid)) {
+		if (!be->novblank)
+			smoldrm_waitforvblank(be->card);
+
+		if (smoldrm_pageflip(be->card, be->crtc_id, out->buffer.fbid)) {
+			/*
+			 * Refused twice over: this driver does not flip. Put the
+			 * frame up with a modeset this once, so it is not lost,
+			 * and draw into that buffer from here on.
+			 */
+			if (smoldrm_attachdumbbuffertocrtc(&out->buffer,
+							   be->conn_id,
+							   be->crtc_id, &be->mode))
+				return -1;
+
+			be->front = index;
+			nomoreflipping(be);
+			return 0;
+		}
 	}
 
+	be->front = index;
 	return 0;
 }
 
@@ -2738,7 +2793,7 @@ int smol2d_present(void *backend_cntx)
 	if (flip_to(be, be->back))
 		return -1;
 
-	be->back = (be->back + 1) % be->nscanout;
+	be->back = be->noflip ? be->front : (be->back + 1) % be->nscanout;
 	pace(be);
 
 	return 0;
