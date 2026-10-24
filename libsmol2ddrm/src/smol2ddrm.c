@@ -1319,7 +1319,7 @@ static const char *seatkeyboard(char *buf, size_t len)
 		if (fd < 0)
 			continue;
 
-		score = smolinput_scorefd(fd);
+		score = smolinput_scorefd(fd, smolinput_score, NULL);
 		close(fd);
 
 		/* scorefd says "not a keyboard" with a negative number */
