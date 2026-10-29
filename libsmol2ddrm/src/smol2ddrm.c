@@ -205,6 +205,41 @@ struct drm_backend {
 
 static uint32_t csfourcc(enum smol2d_colourspace cs);
 
+/*
+ * SMOL2D_DRM_MODE=WxH picks a mode other than the connector's preferred one.
+ *
+ * Worth having wherever the frame is built by the processor, because every
+ * pixel of it is then written across whatever bus the card is on.  On a
+ * PowerMac G5 with a GeForce on plain PCI, presenting 1920x1080 costs about
+ * 48 ms - four megabytes a frame at bus speed - and the same program at
+ * 1280x720 costs less than half that, which is the difference between
+ * fifteen frames a second and thirty.  Nothing else in the frame changes.
+ *
+ * An exact match or nothing: falling back to a different size silently would
+ * be worse than ignoring the request.
+ */
+static int wantedmode(const struct drm_mode_get_connector *conn,
+		      struct drm_mode_modeinfo *mode)
+{
+	const char *want = getenv("SMOL2D_DRM_MODE");
+	struct drm_mode_modeinfo *m;
+	unsigned int w, h, i;
+
+	if (!want || sscanf(want, "%ux%u", &w, &h) != 2)
+		return -1;
+
+	smoldrm_foreach_conn_mode(i, conn, m) {
+		if (m->hdisplay == w && m->vdisplay == h) {
+			memcpy(mode, m, sizeof(*mode));
+			return 0;
+		}
+	}
+
+	fprintf(stderr, "smol2d: no %ux%u mode on this output, using the "
+		"preferred one\n", w, h);
+	return -1;
+}
+
 static int findoutput(int card, struct drm_mode_card_res *res,
 		      uint32_t *conn_id, uint32_t *crtc_id,
 		      struct drm_mode_modeinfo *mode)
@@ -224,6 +259,7 @@ static int findoutput(int card, struct drm_mode_card_res *res,
 
 		/* First mode is the preferred one */
 		memcpy(mode, SMOLDRM_CAST_FROM_DRM_PTR(conn.modes_ptr), sizeof(*mode));
+		wantedmode(&conn, mode);
 
 		smoldrm_foreach_conn_enc(j, &conn, encoder_id) {
 			ret = smoldrm_getcrtcforencoder(card, res, encoder_id, crtc_id);
@@ -2563,7 +2599,7 @@ static int present_scaled(struct drm_backend *be, struct drm_tex *out,
 	 * purpose - see the note above veu_setup() for why sharing the work
 	 * does not pay.
 	 */
-	if (be->veu) {
+	if (be->veu && be->cs == SMOL2D_CS_C8) {
 		smol2d_c8_copy_lut16(be->stage, sw * 2, frame->pixels, sw, sh,
 				     be->lut16, false);
 
@@ -2580,8 +2616,12 @@ static int present_scaled(struct drm_backend *be, struct drm_tex *out,
 #endif
 
 	surface_sync(out, DMA_BUF_SYNC_START | DMA_BUF_SYNC_WRITE);
-	smol2d_c8_scale_lut16(out->pixels, out->stride, dw, dh, frame->pixels,
-			      sw, sh, be->lut16);
+	if (be->cs == SMOL2D_CS_C8)
+		smol2d_c8_scale_lut16(out->pixels, out->stride, dw, dh,
+				      frame->pixels, sw, sh, be->lut16);
+	else
+		smol2d_px_scale16(out->pixels, out->stride, dw, dh,
+				  frame->pixels, frame->stride, sw, sh);
 	surface_sync(out, DMA_BUF_SYNC_END | DMA_BUF_SYNC_WRITE);
 
 	return 0;
@@ -2594,10 +2634,15 @@ int smol2d_setsource(void *backend_cntx, unsigned int w, unsigned int h)
 	if (!be || !w || !h)
 		return -1;
 
-	/* only ever smaller, and only the case the stretch is written for */
+	/* only ever smaller, and only the cases the stretch is written for:
+	 * an indexed session, where the palette is applied on the way, or any
+	 * 16bpp true colour one, where it is a plain nearest-neighbour blow
+	 * up.  Both need a 16bpp scan-out buffer to land in. */
 	if (w > be->mode.hdisplay || h > be->mode.vdisplay)
 		return -1;
-	if (be->cs != SMOL2D_CS_C8 || be->scanoutbpp != 16)
+	if (be->scanoutbpp != 16)
+		return -1;
+	if (be->cs != SMOL2D_CS_C8 && smol2d_cs_bpp(be->cs) != 2)
 		return -1;
 
 	if (w == be->mode.hdisplay && h == be->mode.vdisplay) {

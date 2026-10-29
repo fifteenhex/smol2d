@@ -779,6 +779,60 @@ static inline void smol2d_c8_scale_lut16(void *dst, unsigned int dstpitch,
 }
 
 /*
+ * The true colour sibling of the above: a 16bpp frame stretched to fill a
+ * 16bpp scan-out buffer, nearest neighbour, no palette in the way.
+ *
+ * Same bargain as the C8 one - draw a quarter of the pixels and show them
+ * full screen - and it matters more here, not less.  An indexed frame is one
+ * byte a pixel and the stretch is most of the cost; a true colour one is two,
+ * and anything composed on the CPU at the display's own size pays for every
+ * pixel twice over, once to build the frame and once to present it.  A demo
+ * compositing 1920x1080 by hand on a 2 GHz G5 spends more time moving pixels
+ * than drawing them.
+ */
+static inline void smol2d_px_scale16(void *dst, unsigned int dstpitch,
+				     unsigned int dw, unsigned int dh,
+				     const void *src, unsigned int srcpitch,
+				     unsigned int sw, unsigned int sh)
+{
+	unsigned int row, col;
+
+	for (row = 0; row < dh; row++) {
+		uint16_t *d = (uint16_t *)((uint8_t *)dst + (size_t)row * dstpitch);
+		const uint16_t *s = (const uint16_t *)((const uint8_t *)src +
+				    (size_t)(row * sh / dh) * srcpitch);
+
+		if (dw == sw * 2) {
+			/* the common one: every pixel twice, written as pairs */
+			uint32_t *d32 = (uint32_t *)d;
+
+			for (col = 0; col < sw; col++) {
+				uint32_t v = s[col];
+
+				d32[col] = v | (v << 16);
+			}
+		} else if (dw == sw) {
+			memcpy(d, s, (size_t)dw * 2);
+		} else {
+			/*
+			 * Step a 16.16 accumulator rather than working out
+			 * col * sw / dw each time.  A divide per pixel is
+			 * two million divides a frame at 1080p, which costs
+			 * more than the stretch saves and makes the whole
+			 * exercise pointless.
+			 */
+			uint32_t step = ((uint32_t)sw << 16) / dw;
+			uint32_t acc = 0;
+
+			for (col = 0; col < dw; col++) {
+				*d++ = s[acc >> 16];
+				acc += step;
+			}
+		}
+	}
+}
+
+/*
  * The same out to a 32bpp scan-out buffer. A surface with an alpha channel is
  * the usual reason to be here: miyoodaemon hands out an ARGB8888 layer when
  * something underneath it has to show through, and a program drawing indexed

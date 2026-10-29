@@ -67,6 +67,54 @@ static uint32_t pattern(unsigned int bpp, unsigned int x, unsigned int y)
 	}
 }
 
+/*
+ * The true colour stretch: a frame smaller than the display blown up to fill
+ * it, nearest neighbour.  Checked at an exact doubling, which has its own
+ * path that writes pixel pairs, at 1:1, which is a straight copy, and at a
+ * ratio that is neither, which steps a 16.16 accumulator.  A source pitch
+ * wider than the source is used throughout so a stretch that walks rows by
+ * width rather than by pitch is caught.
+ */
+static void test_px_scale16(void)
+{
+	enum { SW = 4, SH = 3, PAD = 2 };
+	uint16_t src[(SW + PAD) * SH];
+	uint16_t dst[16 * 9];
+	unsigned int x, y;
+
+	for (y = 0; y < SH; y++)
+		for (x = 0; x < SW + PAD; x++)
+			src[y * (SW + PAD) + x] = (uint16_t)(1 + y * 16 + x);
+
+	/* exact doubling */
+	memset(dst, 0, sizeof(dst));
+	smol2d_px_scale16(dst, SW * 2 * 2, SW * 2, SH * 2,
+			  src, (SW + PAD) * 2, SW, SH);
+	for (y = 0; y < SH * 2; y++)
+		for (x = 0; x < SW * 2; x++)
+			check(dst[y * SW * 2 + x] ==
+			      src[(y / 2) * (SW + PAD) + (x / 2)]);
+
+	/* 1:1 */
+	memset(dst, 0, sizeof(dst));
+	smol2d_px_scale16(dst, SW * 2, SW, SH, src, (SW + PAD) * 2, SW, SH);
+	for (y = 0; y < SH; y++)
+		for (x = 0; x < SW; x++)
+			check(dst[y * SW + x] == src[y * (SW + PAD) + x]);
+
+	/* 4x3 -> 16x9, neither doubling nor 1:1 */
+	memset(dst, 0, sizeof(dst));
+	smol2d_px_scale16(dst, 16 * 2, 16, 9, src, (SW + PAD) * 2, SW, SH);
+	for (y = 0; y < 9; y++)
+		for (x = 0; x < 16; x++)
+			check(dst[y * 16 + x] ==
+			      src[(y * SH / 9) * (SW + PAD) + (x * SW / 16)]);
+
+	/* the corners land where they should */
+	check(dst[0] == src[0]);
+	check(dst[8 * 16 + 15] == src[2 * (SW + PAD) + 3]);
+}
+
 static void test_rect_clip(void)
 {
 	int x, y;
@@ -354,6 +402,7 @@ int main(void)
 	unsigned int i;
 
 	test_rect_clip();
+	test_px_scale16();
 	test_colours();
 	test_c8_agrees();
 
