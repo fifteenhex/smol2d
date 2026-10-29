@@ -1166,23 +1166,49 @@ static int scanout_create(struct drm_backend *be)
 		/*
 		 * An indexed scan-out buffer if the display can have one,
 		 * otherwise RGB565 and the palette applied by present(), and
-		 * failing that XRGB8888 the same way. C8 is not universal:
-		 * ADDFB fails with -EINVAL when no plane carries the format,
-		 * which is the case on the SigmaStar GOP, and a virtio-gpu will
-		 * only make a 32bpp buffer, so the failures are fallbacks and
-		 * not errors. Checked on the first buffer and then kept to, so
-		 * the buffers can never end up different formats.
+		 * failing that XRGB8888 the same way. C8 is not universal: a
+		 * SigmaStar GOP refuses it at ADDFB, a virtio-gpu will only
+		 * make a 32bpp buffer, so the failures are fallbacks and not
+		 * errors.
+		 *
+		 * The test is whether the display will actually *show* the
+		 * buffer, not whether ADDFB took it.  A nouveau nv04 display
+		 * accepts a C8 framebuffer quite happily and then refuses the
+		 * modeset, because no plane on it carries the format - so a
+		 * fallback that stops at ADDFB picks C8, fails the modeset
+		 * several steps later, and reports nothing more useful than
+		 * being unable to open a display.  Trying the modeset here
+		 * costs one ioctl per candidate and is the only answer that
+		 * means anything.
 		 */
-		if (scanout_init(be, &be->scanout[0], 8, DRM_FORMAT_C8)) {
-			fourcc = DRM_FORMAT_RGB565;
-			be->scanoutbpp = 16;
-			if (scanout_init(be, &be->scanout[0], 16, fourcc)) {
-				fourcc = DRM_FORMAT_XRGB8888;
-				be->scanoutbpp = 32;
-				if (scanout_init(be, &be->scanout[0], 32, fourcc))
-					return -1;
+		static const struct {
+			uint8_t bpp;
+			uint32_t fourcc;
+		} want[] = {
+			{ 8, DRM_FORMAT_C8 },
+			{ 16, DRM_FORMAT_RGB565 },
+			{ 32, DRM_FORMAT_XRGB8888 },
+		};
+		unsigned int k;
+
+		for (k = 0; k < SMOLDRM_ARRAYSZ(want); k++) {
+			if (scanout_init(be, &be->scanout[0], want[k].bpp,
+					 want[k].fourcc))
+				continue;
+
+			if (!smoldrm_attachdumbbuffertocrtc(
+					&be->scanout[0].buffer, be->conn_id,
+					be->crtc_id, &be->mode)) {
+				be->scanoutbpp = want[k].bpp;
+				fourcc = want[k].fourcc;
+				break;
 			}
+
+			tex_release(be, &be->scanout[0]);
 		}
+
+		if (k == SMOLDRM_ARRAYSZ(want))
+			return -1;
 	} else if (scanout_init(be, &be->scanout[0], be->scanoutbpp, fourcc)) {
 		return -1;
 	}
@@ -1511,24 +1537,45 @@ static int init_owned(void **backend_cntx, enum smol2d_colourspace cs)
 	if (!be)
 		return -1;
 
+	/*
+	 * Say which step failed.  "could not open a display" on its own sends
+	 * the reader looking at their own program, and every one of these is
+	 * a different thing to go and check: a card nobody else is already
+	 * mastering, an output with a monitor on it, a format the hardware
+	 * will scan out, a modeset the driver will accept.
+	 */
+
 	/* nothing from findcard() is smoldrm's own default */
 	be->card = smoldrm_open(findcard(cardpath, sizeof(cardpath)));
-	if (be->card < 0)
+	if (be->card < 0) {
+		printf("smol2d: cannot open the card, or something else is "
+		       "drm master\n");
 		goto err;
+	}
 	be->owned = true;
 
-	if (smoldrm_getresources(be->card, &res))
+	if (smoldrm_getresources(be->card, &res)) {
+		printf("smol2d: the card will not say what it has\n");
 		goto err;
+	}
 
-	if (findoutput(be->card, &res, &be->conn_id, &be->crtc_id, &be->mode))
+	if (findoutput(be->card, &res, &be->conn_id, &be->crtc_id, &be->mode)) {
+		printf("smol2d: no connected output with a usable mode\n");
 		goto err;
+	}
 
-	if (scanout_create(be))
+	if (scanout_create(be)) {
+		printf("smol2d: no scan-out buffer this display will take "
+		       "for a %u bit session\n", smol2d_cs_bpp(be->cs) * 8);
 		goto err;
+	}
 
 	if (smoldrm_attachdumbbuffertocrtc(&be->scanout[0].buffer, be->conn_id,
-					   be->crtc_id, &be->mode))
+					   be->crtc_id, &be->mode)) {
+		printf("smol2d: the modeset was refused (%ux%u on crtc %u)\n",
+		       be->mode.hdisplay, be->mode.vdisplay, be->crtc_id);
 		goto err;
+	}
 
 	be->back = 1;
 	be->front = 0;
