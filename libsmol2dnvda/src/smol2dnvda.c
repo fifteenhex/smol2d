@@ -91,6 +91,10 @@ struct nvda_backend {
 	/* SMOL2D_NVDA_CHECK: verify the card's output against arithmetic */
 	bool check;
 	unsigned long checked, wrong;
+
+	/* SMOL2D_NVDA_SHOT: dump the scan-out buffer as PPM */
+	const char *shot;
+	unsigned int shot_at, shot_every, frame;
 };
 
 static uint64_t now_ms(void)
@@ -330,6 +334,19 @@ int smol2d_init(void **backend_cntx, enum smol2d_colourspace cs)
 	be->back.tex.w = be->mode.hdisplay;
 	be->back.tex.h = be->mode.vdisplay;
 
+	/*
+	 * SMOL2D_NVDA_SHOT=path dumps one frame; with SMOL2D_NVDA_SHOT_EVERY=n
+	 * it dumps every n frames as path.NNNN.ppm, which is how to see
+	 * whether the thing is moving rather than merely on.
+	 */
+	be->shot = getenv("SMOL2D_NVDA_SHOT");
+	be->shot_at = 60;
+	if (getenv("SMOL2D_NVDA_SHOT_AT"))
+		be->shot_at = (unsigned int)atoi(getenv("SMOL2D_NVDA_SHOT_AT"));
+	if (getenv("SMOL2D_NVDA_SHOT_EVERY"))
+		be->shot_every =
+			(unsigned int)atoi(getenv("SMOL2D_NVDA_SHOT_EVERY"));
+
 	be->check = getenv("SMOL2D_NVDA_CHECK") != NULL;
 	if (be->check)
 		printf("smol2dnvda: checking every frame against arithmetic, "
@@ -467,6 +484,56 @@ int smol2d_tex_load(void *backend_cntx, struct smol2d_tex *tex,
 }
 
 /*
+ * Write the scan-out buffer out as a PPM.
+ *
+ * The *scan-out* buffer, on purpose, which is the difference between this and
+ * the game's own --shot: that dumps the indexed frame the game drew, through
+ * the palette, on the CPU - a picture of what the program intended.  This
+ * reads back the pixels the card actually wrote and the CRTC is actually
+ * displaying, so it shows the stretch, the filtering, and anything the engine
+ * got wrong.
+ */
+static void write_shot(struct nvda_backend *be, unsigned int which,
+		       const char *path)
+{
+	unsigned int w = be->mode.hdisplay, h = be->mode.vdisplay;
+	unsigned int stride = be->scan[which].dmcb.pitch / 4;
+	const uint32_t *px = be->scan[which].mapped;
+	unsigned int x, y;
+	uint8_t *row;
+	FILE *f;
+
+	row = malloc((size_t)w * 3);
+	if (!row)
+		return;
+
+	f = fopen(path, "wb");
+	if (!f) {
+		free(row);
+		return;
+	}
+	fprintf(f, "P6\n%u %u\n255\n", w, h);
+
+	smolnvda_bo_cpu_prep(&be->nv, &be->scanbo[which], false);
+	for (y = 0; y < h; y++) {
+		for (x = 0; x < w; x++) {
+			uint32_t p = px[(size_t)y * stride + x];
+
+			row[x * 3 + 0] = (uint8_t)(p >> 16);
+			row[x * 3 + 1] = (uint8_t)(p >> 8);
+			row[x * 3 + 2] = (uint8_t)p;
+		}
+		fwrite(row, 3, w, f);
+	}
+	smolnvda_bo_cpu_fini(&be->nv, &be->scanbo[which]);
+
+	fclose(f);
+	free(row);
+	printf("smol2dnvda: wrote %s - %ux%u, as the card left it\n",
+	       path, w, h);
+}
+
+/*
  * Is the card's output the stretch we asked for?
  *
  * SMOL2D_NVDA_CHECK=1 turns this on, and it is the only thing here that can
@@ -559,6 +626,20 @@ int smol2d_present(void *backend_cntx)
 
 	if (be->check)
 		verify_frame(be, back);
+
+	be->frame++;
+	if (be->shot && be->frame >= be->shot_at &&
+	    (be->shot_every ? !((be->frame - be->shot_at) % be->shot_every)
+			    : be->frame == be->shot_at)) {
+		char path[256];
+
+		if (be->shot_every)
+			snprintf(path, sizeof(path), "%s.%04u.ppm",
+				 be->shot, be->frame);
+		else
+			snprintf(path, sizeof(path), "%s", be->shot);
+		write_shot(be, back, path);
+	}
 
 	if (!be->modeset_done) {
 		ret = smoldrm_attachdumbbuffertocrtc(&be->scan[back],
