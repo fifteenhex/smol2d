@@ -1,0 +1,9 @@
+# Build artefacts.  These got committed once by an over-broad `git add -A`,
+# and the tell was a clean clone failing to link on the G5 with
+#
+#   libsmol2dnvda.a: Relocations in generic ELF (EM: 62)
+#
+# EM 62 is x86-64: an archive built on the workstation had been shipped into
+# a ppc64 tree and the linker was reading it as the foreign object it was.
+*.o
+*.a
