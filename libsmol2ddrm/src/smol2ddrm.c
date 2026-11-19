@@ -57,6 +57,8 @@ struct drm_backend {
 	unsigned int back;
 	bool canflip;
 	bool nodirty;
+	/* a flip has been asked for and its completion event not yet read */
+	bool flipping;
 	/*
 	 * No C8 scanout on this card, so the indexed surface is expanded
 	 * through `palette` on the way to a 32bpp buffer instead. See
@@ -548,6 +550,32 @@ int smol2d_tex_load(void *backend_cntx, struct smol2d_tex *tex, const uint8_t *p
 
 	memcpy(drmtex->pixels, pixels, (size_t)drmtex->tex.w * drmtex->tex.h);
 
+	return 0;
+}
+
+uint8_t *smol2d_tex_map(void *backend_cntx, struct smol2d_tex *tex,
+			unsigned int *stride)
+{
+	struct drm_tex *drmtex = (struct drm_tex *)tex;
+
+	(void)backend_cntx;
+
+	if (!drmtex || !stride)
+		return NULL;
+
+	*stride = drmtex->tex.w;
+	return drmtex->pixels;
+}
+
+int smol2d_tex_touch(void *backend_cntx, struct smol2d_tex *tex,
+		     const struct smol2d_rect *rect)
+{
+	struct drm_backend *be = backend_cntx;
+
+	if (!be || !tex || !rect)
+		return -1;
+
+	damaged(be, tex, rect->x, rect->y, rect->w, rect->h);
 	return 0;
 }
 
@@ -1108,7 +1136,14 @@ static void hint(struct drm_backend *be, uint32_t fbid, const struct damage *d)
 	if (be->nodirty || (!d->n && !d->all))
 		return;
 
-	/* The rows the packed frame took, whatever rectangle it describes */
+	/*
+	 * The rows the packed frame took, whatever rectangle it describes.
+	 * Only when the frame is not about to be flipped to: a flip takes the
+	 * whole buffer over anyway, and a dirty on a buffer no plane is
+	 * showing is a syscall that does nothing.
+	 */
+	if (be->packed && be->flipping)
+		return;
 	if (be->packed) {
 		unsigned int pitch = SMOLDRM_DUMBBUFFER_PITCH(&be->buffers[0]);
 		unsigned int rows = (unsigned int)((be->packed_len + pitch - 1) / pitch);
@@ -1151,6 +1186,48 @@ static void hint(struct drm_backend *be, uint32_t fbid, const struct damage *d)
 		be->nodirty = true;
 }
 
+/*
+ * A flip is already synchronised to the display, so there is no waiting for
+ * a vblank first; the only wait is for the previous flip, which the kernel
+ * refuses to queue a second behind (EBUSY). It asks for an event and the next
+ * flip reads it, so a frame that took longer than a refresh -- every frame,
+ * on a slow machine -- does not wait at all.
+ */
+static int flip(struct drm_backend *be, uint32_t fbid)
+{
+	struct drm_mode_crtc_page_flip pageflip = {
+		.crtc_id = be->crtc_id,
+		.fb_id = fbid,
+		.flags = DRM_MODE_PAGE_FLIP_EVENT,
+	};
+
+	while (be->flipping) {
+		char buf[256];
+		ssize_t n = read(be->card, buf, sizeof(buf));
+		ssize_t at = 0;
+
+		if (n <= 0) {
+			be->flipping = false;
+			break;
+		}
+		while (at + (ssize_t)sizeof(struct drm_event) <= n) {
+			const struct drm_event *e = (const struct drm_event *)(buf + at);
+
+			if (e->type == DRM_EVENT_FLIP_COMPLETE)
+				be->flipping = false;
+			if (e->length < sizeof(*e))
+				break;
+			at += e->length;
+		}
+	}
+
+	if (ioctl(be->card, DRM_IOCTL_MODE_PAGE_FLIP, &pageflip))
+		return -1;
+
+	be->flipping = true;
+	return 0;
+}
+
 int smol2d_present(void *backend_cntx)
 {
 	struct drm_backend *be = backend_cntx;
@@ -1169,9 +1246,7 @@ int smol2d_present(void *backend_cntx)
 	d->area = 0;
 	d->all = false;
 
-	smoldrm_waitforvblank(be->card);
-
-	if (smoldrm_pageflip(be->card, be->crtc_id, buffer->fbid)) {
+	if (flip(be, buffer->fbid)) {
 		if (smoldrm_attachdumbbuffertocrtc(buffer, be->conn_id, be->crtc_id, &be->mode))
 			return -1;
 	}

@@ -145,6 +145,20 @@ void smol2d_tex_destroy(void *backend_cntx, struct smol2d_tex *tex);
 
 int smol2d_tex_load(void *backend_cntx, struct smol2d_tex *tex, const uint8_t *pixels);
 
+/*
+ * Draw into a texture directly rather than loading it: its pixels, *stride
+ * bytes a row, at the same place for as long as the texture lives. Then say
+ * what changed with smol2d_tex_touch() -- on the backbuffer that is what goes
+ * to the screen at the next present, as if a pipeline had drawn it.
+ *
+ * For a program that already builds a whole frame in memory of its own,
+ * which then need not be copied in and blitted across every frame.
+ */
+uint8_t *smol2d_tex_map(void *backend_cntx, struct smol2d_tex *tex,
+			unsigned int *stride);
+int smol2d_tex_touch(void *backend_cntx, struct smol2d_tex *tex,
+		     const struct smol2d_rect *rect);
+
 int smol2d_tex_clear(void *backend_cntx, struct smol2d_tex *tex, const struct smol2d_colour *colour);
 
 int smol2d_tex_setkey(void *backend_cntx, struct smol2d_tex *tex, int key);
@@ -320,6 +334,13 @@ static inline void smol2d_c8_blit_masked(uint8_t *dst, unsigned int dstw, unsign
 			srow = sh - 1 - srow;
 
 		from = src + (size_t)(sy + srow) * srcstride + sx;
+
+		/* The common case, a plain copy, is a row at a time */
+		if (key < 0 && !mask && !(flip & SMOL2D_FLIP_X) &&
+		    rop == SMOL2D_ROP_COPY) {
+			memcpy(to, from + skipx, w);
+			continue;
+		}
 
 		for (col = 0; col < w; col++) {
 			unsigned int scol = skipx + col;

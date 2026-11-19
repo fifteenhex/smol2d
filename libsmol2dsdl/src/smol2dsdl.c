@@ -216,6 +216,35 @@ int smol2d_tex_load(void *backend_cntx, struct smol2d_tex *tex, const uint8_t *p
 	return 0;
 }
 
+uint8_t *smol2d_tex_map(void *backend_cntx, struct smol2d_tex *tex,
+			unsigned int *stride)
+{
+	struct sdl_tex *sdltex = (struct sdl_tex *)tex;
+
+	(void)backend_cntx;
+
+	if (!sdltex || !stride)
+		return NULL;
+
+	*stride = (unsigned int)sdltex->surface->pitch;
+	return sdltex->surface->pixels;
+}
+
+int smol2d_tex_touch(void *backend_cntx, struct smol2d_tex *tex,
+		     const struct smol2d_rect *rect)
+{
+	struct sdl_backend *be = backend_cntx;
+	struct sdl_tex *sdltex = (struct sdl_tex *)tex;
+
+	if (!sdltex || !rect)
+		return -1;
+
+	if (be)
+		show_call(be->show, sdltex->surface, SHOW_LOAD, rect->x, rect->y,
+			  rect->w, rect->h);
+	return 0;
+}
+
 int smol2d_setclip(void *backend_cntx, const struct smol2d_rect *clip)
 {
 	struct sdl_backend *be = backend_cntx;
