@@ -64,6 +64,14 @@ struct drm_backend {
 	 */
 	bool emulated;
 	uint32_t palette[256];
+	/*
+	 * Emulated, but the host expands: see SMOL2D_CS_C8_PACKED. `scale` is
+	 * how much it blows the backbuffer up by, `packed_len` how much of the
+	 * buffer the last frame took.
+	 */
+	bool packed;
+	unsigned int scale;
+	size_t packed_len;
 	struct drm_tex backbuffer;
 	struct smol2d_rect clip;
 	bool hasclip;
@@ -368,7 +376,8 @@ int smol2d_init(void **backend_cntx, enum smol2d_colourspace cs)
 	if (!backend_cntx)
 		return -1;
 
-	if (cs != SMOL2D_CS_C8 && cs != SMOL2D_CS_C8_EMULATED)
+	if (cs != SMOL2D_CS_C8 && cs != SMOL2D_CS_C8_EMULATED &&
+	    cs != SMOL2D_CS_C8_PACKED)
 		return -1;
 
 	card = smoldrm_open(findcard(cardpath, sizeof(cardpath)));
@@ -381,7 +390,9 @@ int smol2d_init(void **backend_cntx, enum smol2d_colourspace cs)
 
 	be->card = card;
 	be->start = now_ns();
-	be->emulated = (cs == SMOL2D_CS_C8_EMULATED);
+	be->packed = (cs == SMOL2D_CS_C8_PACKED);
+	be->emulated = (cs == SMOL2D_CS_C8_EMULATED) || be->packed;
+	be->scale = 1;
 
 	/*
 	 * Until the first smol2d_setpalette() an emulated screen would expand
@@ -415,8 +426,11 @@ int smol2d_init(void **backend_cntx, enum smol2d_colourspace cs)
 
 	be->back = 1;
 
-	be->backbuffer.tex.w = be->mode.hdisplay;
-	be->backbuffer.tex.h = be->mode.vdisplay;
+	if (be->packed && be->mode.hdisplay >= 640 && be->mode.vdisplay >= 400)
+		be->scale = 2;
+
+	be->backbuffer.tex.w = be->mode.hdisplay / be->scale;
+	be->backbuffer.tex.h = be->mode.vdisplay / be->scale;
 	be->backbuffer.key = -1;
 	be->backbuffer.builtin = true;
 	be->backbuffer.pixels = calloc((size_t)be->backbuffer.tex.w, be->backbuffer.tex.h);
@@ -975,6 +989,56 @@ void smol2d_pipeline_destroy(void *backend_cntx, struct smol2d_pipeline *pipelin
 	free(pipeline);
 }
 
+/*
+ * The packed frame: one rectangle covering everything this buffer is behind
+ * on, as indices, with the palette in front. A frame's worth of damage is
+ * nearly always one region anyway, and the header is the only place a
+ * rectangle can go -- the kernel is only ever told about the rows it took.
+ */
+static void flush_packed(struct drm_backend *be, struct smoldrm_dumbbuffer *buffer,
+			 const struct damage *d)
+{
+	unsigned int stride = be->backbuffer.tex.w;
+	struct smol2d_rect r = { 0, 0, be->backbuffer.tex.w, be->backbuffer.tex.h };
+	uint8_t *p = buffer->mapped;
+	unsigned int i, row;
+
+	if (!d->all) {
+		if (!d->n) {
+			be->packed_len = 0;
+			return;
+		}
+		r = d->rects[0];
+		for (i = 1; i < d->n; i++)
+			merge(&r, &d->rects[i]);
+	}
+
+	memcpy(p, SMOL2D_C8P_MAGIC, 4);
+	p[4] = (uint8_t)(r.x >> 8);
+	p[5] = (uint8_t)r.x;
+	p[6] = (uint8_t)(r.y >> 8);
+	p[7] = (uint8_t)r.y;
+	p[8] = (uint8_t)(r.w >> 8);
+	p[9] = (uint8_t)r.w;
+	p[10] = (uint8_t)(r.h >> 8);
+	p[11] = (uint8_t)r.h;
+	p[12] = (uint8_t)be->scale;
+	p[13] = p[14] = p[15] = 0;
+	p += SMOL2D_C8P_HDR;
+
+	for (i = 0; i < 256; i++, p += 3) {
+		p[0] = (uint8_t)(be->palette[i] >> 16);
+		p[1] = (uint8_t)(be->palette[i] >> 8);
+		p[2] = (uint8_t)be->palette[i];
+	}
+
+	for (row = 0; row < r.h; row++, p += r.w)
+		memcpy(p, be->backbuffer.pixels +
+		       (size_t)(r.y + (int)row) * stride + (unsigned int)r.x, r.w);
+
+	be->packed_len = SMOL2D_C8P_PAYLOAD + (size_t)r.w * r.h;
+}
+
 /* Only what changed goes over, which on a slow bus is most of the frame time */
 static void flush(struct drm_backend *be, struct smoldrm_dumbbuffer *buffer,
 		  const struct damage *d)
@@ -982,6 +1046,11 @@ static void flush(struct drm_backend *be, struct smoldrm_dumbbuffer *buffer,
 	unsigned int pitch = SMOLDRM_DUMBBUFFER_PITCH(buffer);
 	unsigned int stride = be->backbuffer.tex.w;
 	unsigned int i, row;
+
+	if (be->packed) {
+		flush_packed(be, buffer, d);
+		return;
+	}
 
 	if (d->all) {
 		if (be->emulated)
@@ -1038,6 +1107,25 @@ static void hint(struct drm_backend *be, uint32_t fbid, const struct damage *d)
 
 	if (be->nodirty || (!d->n && !d->all))
 		return;
+
+	/* The rows the packed frame took, whatever rectangle it describes */
+	if (be->packed) {
+		unsigned int pitch = SMOLDRM_DUMBBUFFER_PITCH(&be->buffers[0]);
+		unsigned int rows = (unsigned int)((be->packed_len + pitch - 1) / pitch);
+
+		if (!rows)
+			return;
+		clips[0].x1 = 0;
+		clips[0].y1 = 0;
+		clips[0].x2 = (unsigned short)be->mode.hdisplay;
+		clips[0].y2 = (unsigned short)rows;
+		dirty.fb_id = fbid;
+		dirty.num_clips = 1;
+		dirty.clips_ptr = SMOLDRM_CAST_TO_DRM_PTR(clips);
+		if (ioctl(be->card, DRM_IOCTL_MODE_DIRTYFB, &dirty))
+			be->nodirty = true;
+		return;
+	}
 
 	if (d->all) {
 		clips[0].x1 = 0;

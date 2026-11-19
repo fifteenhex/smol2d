@@ -88,8 +88,36 @@ enum smol2d_colourspace {
 	 * costs a real palette: changing one re-expands the screen rather than
 	 * being a CLUT write the scanout picks up for free.
 	 */
-	SMOL2D_CS_C8_EMULATED
+	SMOL2D_CS_C8_EMULATED,
+	/*
+	 * Emulated C8 where the other end of the display does the expanding.
+	 * Only for a host that is known to understand it (smol68kctl's
+	 * virtio-gpu does): the buffer handed to the kernel is not pixels but
+	 * the changed rectangle, still 8 bits a pixel, behind a header and the
+	 * palette -- see SMOL2D_C8P_MAGIC. Anything else shows it as noise.
+	 *
+	 * The host also scales. On a mode of at least 640x400 the backbuffer
+	 * is half the mode each way and the host doubles it, so the guest
+	 * moves a quarter of the pixels at a quarter of the size each.
+	 */
+	SMOL2D_CS_C8_PACKED
 };
+
+/*
+ * The packed frame, at the start of the dumb buffer. Fields are big-endian
+ * whatever the guest is:
+ *
+ *   0  'S' 'C' '8' 'P'
+ *   4  u16 x, u16 y        where the rectangle goes, in backbuffer pixels
+ *   8  u16 w, u16 h
+ *  12  u8 scale            backbuffer pixel to screen pixels, each way
+ *  13  u8 0, u16 0
+ *  16  palette, 256 x r g b
+ * 784  w * h indices, row after row with no padding
+ */
+#define SMOL2D_C8P_MAGIC	"SC8P"
+#define SMOL2D_C8P_HDR		16
+#define SMOL2D_C8P_PAYLOAD	(SMOL2D_C8P_HDR + 256 * 3)
 
 /* Bring up the backend */
 int smol2d_init(void **backend_cntx, enum smol2d_colourspace cs);
