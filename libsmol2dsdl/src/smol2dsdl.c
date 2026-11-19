@@ -442,6 +442,18 @@ static enum smol2d_key whichkey(SDL_Keycode code)
 		return SMOL2D_KEY_Y;
 	case SDLK_N:
 		return SMOL2D_KEY_N;
+	case SDLK_0 ... SDLK_9:
+		return (enum smol2d_key)(SMOL2D_KEY_0 + (code - SDLK_0));
+	case SDLK_COMMA:
+		return SMOL2D_KEY_COMMA;
+	case SDLK_PERIOD:
+		return SMOL2D_KEY_PERIOD;
+	case SDLK_MINUS:
+	case SDLK_KP_MINUS:
+		return SMOL2D_KEY_MINUS;
+	case SDLK_EQUALS:
+	case SDLK_KP_PLUS:
+		return SMOL2D_KEY_EQUALS;
 	default:
 		return SMOL2D_KEY_OTHER;
 	}

@@ -235,6 +235,21 @@ enum smol2d_key {
 	SMOL2D_KEY_TAB,
 	SMOL2D_KEY_Y,
 	SMOL2D_KEY_N,
+	/* the weapons, sidestepping on the keyboard, the screen size */
+	SMOL2D_KEY_0,
+	SMOL2D_KEY_1,
+	SMOL2D_KEY_2,
+	SMOL2D_KEY_3,
+	SMOL2D_KEY_4,
+	SMOL2D_KEY_5,
+	SMOL2D_KEY_6,
+	SMOL2D_KEY_7,
+	SMOL2D_KEY_8,
+	SMOL2D_KEY_9,
+	SMOL2D_KEY_COMMA,
+	SMOL2D_KEY_PERIOD,
+	SMOL2D_KEY_MINUS,
+	SMOL2D_KEY_EQUALS,
 };
 
 /*

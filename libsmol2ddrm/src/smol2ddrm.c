@@ -752,6 +752,21 @@ static enum smol2d_key whichkey(uint16_t code)
 		return SMOL2D_KEY_Y;
 	case KEY_N:
 		return SMOL2D_KEY_N;
+	/* KEY_1..KEY_9 then KEY_0, in a row */
+	case KEY_1 ... KEY_9:
+		return (enum smol2d_key)(SMOL2D_KEY_1 + (code - KEY_1));
+	case KEY_0:
+		return SMOL2D_KEY_0;
+	case KEY_COMMA:
+		return SMOL2D_KEY_COMMA;
+	case KEY_DOT:
+		return SMOL2D_KEY_PERIOD;
+	case KEY_MINUS:
+	case KEY_KPMINUS:
+		return SMOL2D_KEY_MINUS;
+	case KEY_EQUAL:
+	case KEY_KPPLUS:
+		return SMOL2D_KEY_EQUALS;
 	default:
 		return SMOL2D_KEY_OTHER;
 	}
