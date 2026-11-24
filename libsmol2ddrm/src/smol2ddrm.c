@@ -87,6 +87,36 @@ struct drm_backend {
 	bool grabbed;
 };
 
+/*
+ * SMOL2D_MODE=<w>x<h>[@<hz>] picks a mode the connector offers instead of
+ * the preferred one, which on a big monitor is far more pixels than a slow
+ * machine can push: a 1920x1080 C8 frame is 2 MB, a 640x480 one 300 KB, and
+ * the monitor does the scaling for nothing. Without a refresh rate the
+ * highest one at that size wins. No match keeps the preferred mode.
+ */
+static void pickmode(struct drm_mode_get_connector *conn, struct drm_mode_modeinfo *mode)
+{
+	const char *want = getenv("SMOL2D_MODE");
+	unsigned int w = 0, h = 0, hz = 0, i;
+	struct drm_mode_modeinfo *m;
+	int found = 0;
+
+	if (!want || !want[0])
+		return;
+	if (sscanf(want, "%ux%u@%u", &w, &h, &hz) < 2)
+		return;
+
+	smoldrm_foreach_conn_mode(i, conn, m) {
+		if (m->hdisplay != w || m->vdisplay != h)
+			continue;
+		if (hz && m->vrefresh != hz)
+			continue;
+		if (!found || m->vrefresh > mode->vrefresh)
+			*mode = *m;
+		found = 1;
+	}
+}
+
 static int findoutput(int card, struct drm_mode_card_res *res,
 		      uint32_t *conn_id, uint32_t *crtc_id,
 		      struct drm_mode_modeinfo *mode)
@@ -104,8 +134,9 @@ static int findoutput(int card, struct drm_mode_card_res *res,
 		if (!smoldrm_connectorisusable(&conn))
 			continue;
 
-		/* First mode is the preferred one */
+		/* First mode is the preferred one, unless SMOL2D_MODE asks */
 		memcpy(mode, SMOLDRM_CAST_FROM_DRM_PTR(conn.modes_ptr), sizeof(*mode));
+		pickmode(&conn, mode);
 
 		smoldrm_foreach_conn_enc(j, &conn, encoder_id) {
 			ret = smoldrm_getcrtcforencoder(card, res, encoder_id, crtc_id);
@@ -330,7 +361,7 @@ static const char *seatkeyboard(char *buf, size_t len)
 		if (fd < 0)
 			continue;
 
-		score = smolinput_scorefd(fd);
+		score = smolinput_scorefd(fd, smolinput_score, NULL);
 		close(fd);
 
 		/* scorefd says "not a keyboard" with a negative number */
