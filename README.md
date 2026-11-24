@@ -6,6 +6,17 @@
 - SDL backend for easier development/testing.
 - Pull in smolinput and smolalsa to do input and sound too.
 
+## Picking the mode on the DRM backend
+
+The DRM backend scans out the connector's preferred mode, which on a big
+monitor is more pixels than a slow machine can push. Ask for another one the
+connector offers with
+
+    SMOL2D_MODE=<w>x<h>[@<hz>]   e.g. 640x480; without a rate the highest wins
+
+A 640x480 C8 frame is 300 KB against 2 MB at 1920x1080, and the monitor does
+the scaling. No match keeps the preferred mode.
+
 ## Watching a frame get built
 
 The SDL backend can open a second window showing how a frame is drawn: the
