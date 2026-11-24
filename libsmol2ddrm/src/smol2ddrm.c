@@ -403,7 +403,7 @@ int smol2d_init(void **backend_cntx, enum smol2d_colourspace cs)
 	struct drm_mode_card_res __smoldrm_cleanup_resources res = { 0 };
 	char cardpath[SMOL2D_SEAT_PATH_MAX];
 	struct drm_backend *be;
-	unsigned int i;
+	unsigned int i, c8;
 	int card;
 
 	if (!backend_cntx)
@@ -412,6 +412,22 @@ int smol2d_init(void **backend_cntx, enum smol2d_colourspace cs)
 	if (cs != SMOL2D_CS_C8 && cs != SMOL2D_CS_C8_EMULATED &&
 	    cs != SMOL2D_CS_C8_PACKED)
 		return -1;
+
+	/*
+	 * SMOL2D_C8=emulated|packed: what a plain C8 request becomes. For a
+	 * program that asks for C8 and knows nothing else, on a display that
+	 * has no C8 (simpledrm has none) or behind a host that expands the
+	 * packed frame itself -- chosen by whoever starts the program, since
+	 * only they know what is at the other end.
+	 */
+	if (cs == SMOL2D_CS_C8) {
+		const char *want = getenv("SMOL2D_C8");
+
+		if (want && !strcmp(want, "emulated"))
+			cs = SMOL2D_CS_C8_EMULATED;
+		else if (want && !strcmp(want, "packed"))
+			cs = SMOL2D_CS_C8_PACKED;
+	}
 
 	card = smoldrm_open(findcard(cardpath, sizeof(cardpath)));
 	if (card < 0)
@@ -450,6 +466,20 @@ int smol2d_init(void **backend_cntx, enum smol2d_colourspace cs)
 			? smoldrm_dumbbuffer_simple(card, &be->mode, &be->buffers[i])
 			: smoldrm_dumbbuffer_c8(card, &be->mode, &be->buffers[i]);
 
+		/*
+		 * No C8 framebuffer on this display (the kernel refuses the
+		 * format): emulate it rather than fail, which is what a
+		 * program asking for C8 would have to do by hand otherwise.
+		 */
+		if (ret && !be->emulated && !i) {
+			be->emulated = true;
+			for (c8 = 0; c8 < 256; c8++)
+				be->palette[c8] = ((uint32_t)c8 << 16) |
+						  ((uint32_t)c8 << 8) | c8;
+			memset(&be->buffers[0], 0, sizeof(be->buffers[0]));
+			i--;		/* wraps; the loop brings it back to 0 */
+			continue;
+		}
 		if (ret)
 			goto err_buffers;
 	}
