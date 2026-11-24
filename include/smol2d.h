@@ -136,6 +136,16 @@ void smol2d_mask_destroy(void *backend_cntx, struct smol2d_mask *mask);
 /* Get a texture for the screen you should be building */
 struct smol2d_tex *smol2d_getbackbuffer(void *backend_cntx);
 
+/*
+ * Ask for a backbuffer smaller than the display, which present() then scales
+ * up to fill it. Returns 0 if the backend will do it, in which case
+ * smol2d_getbackbuffer() from then on is w by h, and -1 if it will not, in
+ * which case nothing has changed and the caller should carry on at the
+ * display's own size. (The same call as on intern-smol2d-all; this backend
+ * never stretches, so programs written against that one still link.)
+ */
+int smol2d_setsource(void *backend_cntx, unsigned int w, unsigned int h);
+
 
 int smol2d_tex_create(void *backend_cntx,
 		      struct smol2d_tex **tex,

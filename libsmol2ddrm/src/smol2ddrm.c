@@ -551,6 +551,14 @@ int smol2d_setpalette(void *backend_cntx, const struct smol2d_palette *palette)
 	return smoldrm_setclut(be->card, be->crtc_id, &clut) ? -1 : 0;
 }
 
+int smol2d_setsource(void *backend_cntx, unsigned int w, unsigned int h)
+{
+	(void)backend_cntx;
+	(void)w;
+	(void)h;
+	return -1;
+}
+
 struct smol2d_tex *smol2d_getbackbuffer(void *backend_cntx)
 {
 	struct drm_backend *be = backend_cntx;
