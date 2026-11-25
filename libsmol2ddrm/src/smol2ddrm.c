@@ -1271,20 +1271,15 @@ static void hint(struct drm_backend *be, uint32_t fbid, const struct damage *d)
 }
 
 /*
- * A flip is already synchronised to the display, so there is no waiting for
- * a vblank first; the only wait is for the previous flip, which the kernel
- * refuses to queue a second behind (EBUSY). It asks for an event and the next
- * flip reads it, so a frame that took longer than a refresh -- every frame,
- * on a slow machine -- does not wait at all.
+ * The previous flip's completion event.  Until it has come, the buffer that
+ * flip replaced may still be on the display (or, on a display that is a
+ * window on another machine, still be read by it), and that is the buffer
+ * the next frame goes into: so present waits here BEFORE copying the frame
+ * in, not only before the next flip.  The frame itself was drawn in the
+ * backbuffer in RAM meanwhile, so the wait overlaps the drawing.
  */
-static int flip(struct drm_backend *be, uint32_t fbid)
+static void flip_wait(struct drm_backend *be)
 {
-	struct drm_mode_crtc_page_flip pageflip = {
-		.crtc_id = be->crtc_id,
-		.fb_id = fbid,
-		.flags = DRM_MODE_PAGE_FLIP_EVENT,
-	};
-
 	while (be->flipping) {
 		char buf[256];
 		ssize_t n = read(be->card, buf, sizeof(buf));
@@ -1304,7 +1299,24 @@ static int flip(struct drm_backend *be, uint32_t fbid)
 			at += e->length;
 		}
 	}
+}
 
+/*
+ * A flip is already synchronised to the display, so there is no waiting for
+ * a vblank first; the only wait is for the previous flip, which the kernel
+ * refuses to queue a second behind (EBUSY). It asks for an event and the next
+ * flip reads it, so a frame that took longer than a refresh -- every frame,
+ * on a slow machine -- does not wait at all.
+ */
+static int flip(struct drm_backend *be, uint32_t fbid)
+{
+	struct drm_mode_crtc_page_flip pageflip = {
+		.crtc_id = be->crtc_id,
+		.fb_id = fbid,
+		.flags = DRM_MODE_PAGE_FLIP_EVENT,
+	};
+
+	flip_wait(be);
 	if (ioctl(be->card, DRM_IOCTL_MODE_PAGE_FLIP, &pageflip))
 		return -1;
 
@@ -1324,6 +1336,7 @@ int smol2d_present(void *backend_cntx)
 	buffer = &be->buffers[be->back];
 	d = &be->damage[be->back];
 
+	flip_wait(be);
 	flush(be, buffer, d);
 	hint(be, buffer->fbid, d);
 	d->n = 0;
