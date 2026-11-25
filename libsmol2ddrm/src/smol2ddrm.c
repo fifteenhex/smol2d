@@ -612,12 +612,19 @@ int smol2d_tex_load(void *backend_cntx, struct smol2d_tex *tex, const uint8_t *p
 {
 	struct drm_tex *drmtex = (struct drm_tex *)tex;
 
-	(void)backend_cntx;
-
 	if (!drmtex || !pixels)
 		return -1;
 
 	memcpy(drmtex->pixels, pixels, (size_t)drmtex->tex.w * drmtex->tex.h);
+
+	/*
+	 * Loading the backbuffer is drawing all of it.  Without this a program
+	 * that hands over whole frames (Quake's VID_Update) got nothing copied
+	 * to the display at present, except when something else marked the
+	 * buffers dirty -- a palette change -- so the screen moved in jumps,
+	 * at palette flashes.
+	 */
+	damaged(backend_cntx, tex, 0, 0, drmtex->tex.w, drmtex->tex.h);
 
 	return 0;
 }
