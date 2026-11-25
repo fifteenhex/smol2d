@@ -1324,6 +1324,38 @@ static int flip(struct drm_backend *be, uint32_t fbid)
 	return 0;
 }
 
+/*
+ * SMOL2D_STAMP=1: a frame counter in the top left corner of every frame
+ * that goes to the display, 16 bits as 16 blocks of 8x8 pixels (white =
+ * 1, black = 0, most significant first), drawn after the frame.  For
+ * measuring what a display really shows, frame by frame (sonnetfw's
+ * scanstamp reads it back from the A4000's scan-out at every vblank).
+ * 32 bits a pixel only.
+ */
+static void stamp(struct drm_backend *be, struct smoldrm_dumbbuffer *buffer)
+{
+	static int on = -1;
+	static unsigned int count;
+	unsigned int pitch = SMOLDRM_DUMBBUFFER_PITCH(buffer) / 4, x, y, b;
+	uint32_t *px = buffer->mapped;
+
+	if (on < 0) {
+		const char *e = getenv("SMOL2D_STAMP");
+
+		on = e && *e == '1';
+	}
+	if (!on || !px || buffer->dmcb.bpp != 32 || be->mode.hdisplay < 128 || be->mode.vdisplay < 8)
+		return;
+	count++;
+	for (b = 0; b < 16; b++) {
+		uint32_t v = (count >> (15 - b)) & 1 ? 0x00ffffff : 0;
+
+		for (y = 0; y < 8; y++)
+			for (x = 0; x < 8; x++)
+				px[y * pitch + b * 8 + x] = v;
+	}
+}
+
 int smol2d_present(void *backend_cntx)
 {
 	struct drm_backend *be = backend_cntx;
@@ -1336,8 +1368,48 @@ int smol2d_present(void *backend_cntx)
 	buffer = &be->buffers[be->back];
 	d = &be->damage[be->back];
 
-	flip_wait(be);
-	flush(be, buffer, d);
+	{
+		/*
+		 * With SMOL2D_STAMP, where a frame's time goes: drawing (from the
+		 * last present to this one), waiting for the last flip, copying.
+		 * Every 5 s: means and maxima, and how many frames took over
+		 * 60 ms, the ones a 60 Hz display holds for four refreshes.
+		 */
+		static uint64_t last, t_stat;
+		static double sum_draw, sum_wait, sum_copy, max_draw, max_wait, max_copy;
+		static unsigned int n, slow, slow_wait;
+		uint64_t a = now_ns(), b, c;
+
+		flip_wait(be);
+		b = now_ns();
+		flush(be, buffer, d);
+		stamp(be, buffer);
+		c = now_ns();
+		if (getenv("SMOL2D_STAMP") && last) {
+			double dr = (a - last) / 1e6, w = (b - a) / 1e6, cp = (c - b) / 1e6;
+
+			sum_draw += dr; sum_wait += w; sum_copy += cp;
+			if (dr > max_draw) max_draw = dr;
+			if (w > max_wait) max_wait = w;
+			if (cp > max_copy) max_copy = cp;
+			if (c - last > 60000000ull) {
+				slow++;
+				if (w > dr && w > cp)
+					slow_wait++;
+			}
+			n++;
+			if (c - t_stat > 5000000000ull) {
+				fprintf(stderr, "smol2d: %u frames: draw %.1f ms (max %.1f), wait for the "
+					"flip %.1f (max %.1f), copy %.1f (max %.1f); %u over 60 ms, %u of "
+					"them mostly waiting\n", n, sum_draw / n, max_draw, sum_wait / n,
+					max_wait, sum_copy / n, max_copy, slow, slow_wait);
+				n = slow = slow_wait = 0;
+				sum_draw = sum_wait = sum_copy = max_draw = max_wait = max_copy = 0;
+				t_stat = c;
+			}
+		}
+		last = c;
+	}
 	hint(be, buffer->fbid, d);
 	d->n = 0;
 	d->area = 0;
