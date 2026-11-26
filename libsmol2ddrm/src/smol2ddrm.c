@@ -476,6 +476,15 @@ int smol2d_init(void **backend_cntx, enum smol2d_colourspace cs)
 			for (c8 = 0; c8 < 256; c8++)
 				be->palette[c8] = ((uint32_t)c8 << 16) |
 						  ((uint32_t)c8 << 8) | c8;
+			/*
+			 * The C8 buffer may have been made before the kernel
+			 * refused its framebuffer: give it back. On a display
+			 * whose memory is a small fixed pool (sonnet-display's
+			 * heads) it would otherwise keep the room the two
+			 * real buffers need.
+			 */
+			if (be->buffers[0].dmcb.handle)
+				smoldrm_cleanupdumbbuffer(&be->buffers[0]);
 			memset(&be->buffers[0], 0, sizeof(be->buffers[0]));
 			i--;		/* wraps; the loop brings it back to 0 */
 			continue;
