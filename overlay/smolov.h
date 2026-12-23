@@ -47,8 +47,11 @@ struct smolov_ops {
 	void (*pointer)(void *user, int client, int x, int y, unsigned int buttons,
 			int relative);
 
-	/* What the machine can be told; NULL leaves it out of the menu */
+	/* What the machine can be told; NULL leaves it out of the menu. A
+	   reset is called reset_name in the menu if that is set ("Ctrl-Alt-Del"
+	   for a guest that reboots itself) */
 	void (*reset)(void *user);
+	const char *reset_name;
 	/* 0 if the machine is now paused (on) or running (off) */
 	int (*pause)(void *user, int on);
 	/* a disk into drive d, or out of it (path NULL); 0 if it worked */
@@ -78,6 +81,8 @@ void smolov_set_bar(struct smolov *ov, int on);
 void smolov_set_hotkey(struct smolov *ov, uint32_t keysym);
 /* Where screenshots go (default "."): PNG, the picture without the frame */
 void smolov_set_shots(struct smolov *ov, const char *dir);
+/* The machine has sound (default) or not: without, no volume anywhere */
+void smolov_set_sound(struct smolov *ov, int has);
 
 /* ---- what the machine has ----------------------------------------------- */
 

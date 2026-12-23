@@ -99,8 +99,9 @@ another layer. `make test` checks them.
 
 ## The VNC backend (libsmol2dvnc)
 
-smol2d on a VNC socket, through smolrfb (a header library: `SMOLRFBDIR`,
-fpgaslop carries one). Every frame present() puts up goes to every viewer,
+smol2d on a VNC socket, through smolrfb - the header-only RFB server
+(`gitolite3@gitolite:smolrfb.git`), a submodule here as it is in fpgaslop:
+`git submodule update --init smolrfb`. Every frame present() puts up goes to every viewer,
 the rows that changed and no more; the drawing is the header's software
 paths over plain memory, in any colourspace. The environment stands in for
 a mode:

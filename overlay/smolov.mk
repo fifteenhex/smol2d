@@ -11,13 +11,14 @@
 #
 # and compile the program's own sources with $(SMOLOV_CPPFLAGS). The display
 # is a smol2d backend, and which one is the link's choice: $(SMOLOV_VNC) is
-# libsmol2dvnc (needs SMOLRFBDIR, a smolrfb checkout), $(SMOLOV_SDL) with
+# libsmol2dvnc (on smolrfb: smol2d's submodule, or SMOLRFBDIR), $(SMOLOV_SDL) with
 # $(SMOLOV_SDL_LIBS) is libsmol2dsdl, a window. The overlay
 # is built for the host's C library, like the tools that use it; LVGL's
 # sources are compiled here, into SMOLOV_BUILD, rather than by anything in
 # the LVGL tree, which stays untouched. lv_conf.h is the overlay's own.
 
 SMOLOV_DIR := $(SMOL2DDIR)/overlay
+SMOLRFBDIR ?= $(SMOL2DDIR)/smolrfb
 SMOLOV_BUILD ?= build/smolov
 SMOLOV_CC ?= $(CC)
 SMOLOV_CFLAGS ?= -O2 -g
@@ -62,7 +63,8 @@ $(SMOLOV_BUILD)/lvgl/%.o: $(LVGLDIR)/%.c $(SMOLOV_DIR)/lv_conf.h
 SMOLOV_VNC := $(SMOLOV_BUILD)/smol2dvnc.o
 $(SMOLOV_VNC): $(SMOL2DDIR)/libsmol2dvnc/src/smol2dvnc.c $(SMOL2DDIR)/include/smol2d.h \
 		$(SMOL2DDIR)/include/smol2d_keys.h
-	@test -f $(SMOLRFBDIR)/smolrfb.h || { echo "smolov.mk: pass SMOLRFBDIR (a smolrfb checkout)"; exit 1; }
+	@test -f $(SMOLRFBDIR)/smolrfb.h || { echo "smolov.mk: no smolrfb at $(SMOLRFBDIR):"; \
+	  echo "  git -C $(SMOL2DDIR) submodule update --init smolrfb, or pass SMOLRFBDIR"; exit 1; }
 	@mkdir -p $(dir $@)
 	$(SMOLOV_CC) $(SMOLOV_CFLAGS) -Wall -Wextra -I$(SMOL2DDIR)/include -I$(SMOLRFBDIR) -c -o $@ $<
 

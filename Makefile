@@ -5,8 +5,8 @@ include toolchain.mk
 demos: backends
 	$(MAKE) -C demos
 
-# The VNC backend wants smolrfb, a header library: next door, or SMOLRFBDIR
-SMOLRFBDIR ?= $(wildcard ../smolrfb)
+# The VNC backend wants smolrfb, a header library: the submodule, or SMOLRFBDIR
+SMOLRFBDIR ?= $(patsubst %/smolrfb.h,%,$(wildcard smolrfb/smolrfb.h))
 
 backends:
 ifdef HAVE_SDL

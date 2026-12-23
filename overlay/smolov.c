@@ -194,6 +194,7 @@ struct smolov {
 	int vol, mute;
 	float gain;
 	int paused;
+	int nosound;
 };
 
 /* the rows of the page on screen: what each is */
@@ -408,6 +409,7 @@ void smolov_set_pad(struct smolov *ov, int pad, uint32_t rgb)
 void smolov_set_bar(struct smolov *ov, int on) { ov->bar = !!on; }
 void smolov_set_hotkey(struct smolov *ov, uint32_t keysym) { ov->hotkey = keysym; ov->bar_built = -1; }
 void smolov_set_shots(struct smolov *ov, const char *dir) { ov_copy(ov->shots, sizeof(ov->shots), dir); }
+void smolov_set_sound(struct smolov *ov, int has) { ov->nosound = !has; }
 
 int smolov_drive(struct smolov *ov, const char *label, const char *exts, const char *roots)
 {
@@ -911,6 +913,7 @@ static void ov_update_bar(struct smolov *ov)
 	}
 	ov_set_text(ov->b_toast, ov->toast[0] && ov_ms() < ov->toast_until ? ov->toast : "");
 	ov_hidden(ov->b_paused, !ov->paused);
+	ov_hidden(ov->b_vol, ov->nosound);
 	if (ov->mute)
 		snprintf(buf, sizeof(buf), LV_SYMBOL_MUTE " muted");
 	else
@@ -1163,13 +1166,18 @@ static void ov_page(struct smolov *ov, enum ov_page page, int focus)
 		ov_row(ov, R_BACK, 0, LV_SYMBOL_PLAY, buf, NULL, C_VALUE);
 		if (ov->ops.pause)
 			ov_row(ov, R_PAUSE, 0, LV_SYMBOL_PAUSE, "Pause", "", C_TEXT);
-		if (ov->ops.reset)
-			ov_row(ov, R_RESET, 0, LV_SYMBOL_REFRESH, "Reset...", NULL, C_TEXT);
+		if (ov->ops.reset) {
+			snprintf(buf, sizeof(buf), "%s...",
+				 ov->ops.reset_name ? ov->ops.reset_name : "Reset");
+			ov_row(ov, R_RESET, 0, LV_SYMBOL_REFRESH, buf, NULL, C_TEXT);
+		}
 		for (int d = 0; d < ov->ndrv; d++)
 			ov_row(ov, R_DRIVE, d, LV_SYMBOL_DRIVE, ov->drv[d].label,
 			       ov->drv[d].media[0] ? ov_base(ov->drv[d].media) : "empty", C_TEXT);
-		ov_row(ov, R_VOLUME, 0, LV_SYMBOL_VOLUME_MAX, "Volume", "", C_TEXT);
-		ov_row(ov, R_MUTE, 0, LV_SYMBOL_MUTE, "Sound", "", C_TEXT);
+		if (!ov->nosound) {
+			ov_row(ov, R_VOLUME, 0, LV_SYMBOL_VOLUME_MAX, "Volume", "", C_TEXT);
+			ov_row(ov, R_MUTE, 0, LV_SYMBOL_MUTE, "Sound", "", C_TEXT);
+		}
 		for (int s = 0; s < ov->nset; s++)
 			ov_row(ov, R_SETTING, s, LV_SYMBOL_SETTINGS, ov->set[s].label, "", C_TEXT);
 		ov_row(ov, R_BAR, 0, LV_SYMBOL_BARS, "Status bar", "", C_TEXT);
@@ -1178,9 +1186,15 @@ static void ov_page(struct smolov *ov, enum ov_page page, int focus)
 			    LV_SYMBOL_LEFT LV_SYMBOL_RIGHT " change    Esc close");
 		break;
 	case P_CONFIRM:
-		snprintf(buf, sizeof(buf), "Reset the %s?", ov->name);
+		if (ov->ops.reset_name)
+			snprintf(buf, sizeof(buf), "%s to the %s?", ov->ops.reset_name, ov->name);
+		else
+			snprintf(buf, sizeof(buf), "Reset the %s?", ov->name);
 		ov_set_text(ov->title, buf);
-		snprintf(buf, sizeof(buf), "Reset the %s", ov->name);
+		if (ov->ops.reset_name)
+			snprintf(buf, sizeof(buf), "%s", ov->ops.reset_name);
+		else
+			snprintf(buf, sizeof(buf), "Reset the %s", ov->name);
 		ov_row(ov, R_YES, 0, LV_SYMBOL_REFRESH, buf, NULL, C_TEXT);
 		ov_row(ov, R_NO, 0, LV_SYMBOL_CLOSE, "Cancel", NULL, C_TEXT);
 		ov_set_text(ov->hint, "Enter choose    Esc back");
@@ -1593,7 +1607,7 @@ static void ov_activate(struct smolov *ov, int row, int dir)
 		if (dir)
 			break;
 		ov->ops.reset(ov->ops.user);
-		smolov_toast(ov, "Reset");
+		smolov_toast(ov, "%s", ov->ops.reset_name ? ov->ops.reset_name : "Reset");
 		ov->paused = 0;
 		ov_menu(ov, 0);
 		break;

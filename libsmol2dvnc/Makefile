@@ -1,9 +1,9 @@
 include ../toolchain.mk
 
 # smolrfb, the RFB server this backend is a display on: a header library,
-# checked out next door or wherever SMOLRFBDIR says (fpgaslop carries one as
-# a submodule).
-SMOLRFBDIR ?= ../../smolrfb
+# smol2d's submodule (git submodule update --init smolrfb), or wherever
+# SMOLRFBDIR says.
+SMOLRFBDIR ?= ../smolrfb
 
 ifeq (,$(wildcard $(SMOLRFBDIR)/smolrfb.h))
 $(error no smolrfb at $(SMOLRFBDIR): pass SMOLRFBDIR)
