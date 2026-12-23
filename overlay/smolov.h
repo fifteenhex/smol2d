@@ -9,11 +9,13 @@
  * layer that is composed over the picture (smol2d_px_over), so the machine
  * never knows it is there and never sees a key that was meant for it.
  *
- * Nothing in here knows how the result gets to a screen. Input arrives as X
- * keysyms and pointer positions in the composed frame's coordinates - what an
- * RFB server is given, and what an SDL or evdev front end can make in a
- * table - and the composed frame is 0x00RRGGBB rows. smolov_rfb.h is the glue
- * for smolrfb; smolov_sdl.c is a native front end on smol2d's SDL backend.
+ * Nothing in here knows which screen the result goes to: smolov_show() puts
+ * the composed frame on a smol2d display and smolov_event() takes that
+ * display's input, so the backend linked in decides - libsmol2dvnc for a VNC
+ * viewer, libsmol2dsdl for a window, libsmol2ddrm for a monitor - and
+ * nothing above it changes. Underneath those two is plain memory and plain
+ * calls (smolov_compose(), smolov_key(), smolov_pointer()) for a front end
+ * that is not smol2d at all.
  *
  * The machine describes itself: its drives (with the directories to pick
  * disks from), its status items (LEDs and short texts), its settings (each a
@@ -31,16 +33,19 @@
 #include <stdint.h>
 #endif
 
+#include <smol2d.h>
+
 struct smolov;
 
 struct smolov_ops {
 	void *user;
-	/* The machine's own input. A key as an X keysym. A pointer in picture
-	   coordinates (clamped to the picture), or - when relative is set -
-	   exactly as the viewer sent it (smolrfb's relative clients send
-	   motion round 0x7FFF). client is the viewer's index, or 0. */
-	void (*key)(void *user, uint32_t keysym, int down);
-	void (*pointer)(void *user, int client, int x, int y, unsigned int buttons);
+	/* The machine's own input. A key as an X keysym and a Linux key code
+	   (either may be 0, smol2d_keys.h). A pointer in picture coordinates
+	   (clamped to the picture), or with relative set the motion alone;
+	   buttons as SMOL2D_BUTTON_*. client is which viewer, or 0. */
+	void (*key)(void *user, uint32_t keysym, uint16_t code, int down);
+	void (*pointer)(void *user, int client, int x, int y, unsigned int buttons,
+			int relative);
 
 	/* What the machine can be told; NULL leaves it out of the menu */
 	void (*reset)(void *user);
@@ -123,6 +128,8 @@ void smolov_tick(struct smolov *ov);
  * changed since the last call (the viewer needs telling), else 0.
  */
 int smolov_compose(struct smolov *ov, const uint32_t *pic, int w, int h, int stride);
+/* the last picture composed again (the size held, say); as compose() */
+int smolov_recompose(struct smolov *ov);
 /* the composed frame: w x h, rows packed */
 const uint32_t *smolov_output(const struct smolov *ov, int *w, int *h);
 /* where the picture is in it, and how big */
@@ -134,11 +141,21 @@ void smolov_picture_rect(const struct smolov *ov, int *x, int *y, int *w, int *h
  */
 void smolov_fix_size(struct smolov *ov, int w, int h);
 
+/*
+ * The composed frame onto a smol2d display (an SMOL2D_CS_ARGB8888 session),
+ * which is asked to follow the frame's size; one that cannot keeps its own
+ * and the frame is held at it (smolov_fix_size()), and asked again now and
+ * then. What smol2d_present() returned.
+ */
+int smolov_show(struct smolov *ov, void *s2d);
+
 /* ---- input, from the viewer --------------------------------------------- */
 
+/* A smol2d display's event: to the menu, the bar or the machine */
+void smolov_event(struct smolov *ov, const struct smol2d_event *ev);
 /* A key: goes to the menu if it is open (or opens it), else to the machine */
-void smolov_key(struct smolov *ov, uint32_t keysym, int down);
-/* A pointer in the composed frame's coordinates (relative: see ops) */
+void smolov_key(struct smolov *ov, uint32_t keysym, uint16_t code, int down);
+/* A pointer in the composed frame's coordinates, or motion (relative) */
 void smolov_pointer(struct smolov *ov, int client, int x, int y,
 		    unsigned int buttons, int relative);
 int smolov_menu_is_open(const struct smolov *ov);

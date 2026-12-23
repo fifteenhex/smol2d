@@ -26,16 +26,18 @@ static char last_insert[1024], last_cmd[128];
 static int last_x, last_y;
 static unsigned last_b;
 
-static void m_key(void *u, uint32_t ks, int down)
+static void m_key(void *u, uint32_t ks, uint16_t code, int down)
 {
+	(void)code;
 	(void)u;
 	keys_seen++;
 	last_key = (int)ks;
 	last_down = down;
 }
 
-static void m_pointer(void *u, int client, int x, int y, unsigned b)
+static void m_pointer(void *u, int client, int x, int y, unsigned b, int rel)
 {
+	(void)rel;
 	(void)u;
 	(void)client;
 	ptr_seen++;
@@ -120,8 +122,8 @@ static void frame(const char *name)
 
 static void key(uint32_t ks)
 {
-	smolov_key(ov, ks, 1);
-	smolov_key(ov, ks, 0);
+	smolov_key(ov, ks, 0, 1);
+	smolov_key(ov, ks, 0, 0);
 	smolov_compose(ov, pic, pw, ph, pw);
 }
 
@@ -201,19 +203,19 @@ int main(int argc, char **argv)
 
 	/* keys reach the machine; the hotkey does not */
 	k0 = keys_seen;
-	smolov_key(ov, 'a', 1);
+	smolov_key(ov, 'a', 0, 1);
 	check(keys_seen == k0 + 1 && last_key == 'a' && last_down == 1);
-	smolov_key(ov, K_F12, 1);		/* opens the menu, with 'a' still down */
+	smolov_key(ov, K_F12, 0, 1);		/* opens the menu, with 'a' still down */
 	check(smolov_menu_is_open(ov));
 	check(keys_seen == k0 + 2 && last_key == 'a' && last_down == 0);
-	smolov_key(ov, K_F12, 0);
-	smolov_key(ov, 'a', 0);			/* already let go of */
+	smolov_key(ov, K_F12, 0, 0);
+	smolov_key(ov, 'a', 0, 0);			/* already let go of */
 	check(keys_seen == k0 + 2);
 	frame("menu");
 
 	/* the pointer into the picture, minus the border */
-	smolov_key(ov, K_ESC, 1);
-	smolov_key(ov, K_ESC, 0);
+	smolov_key(ov, K_ESC, 0, 1);
+	smolov_key(ov, K_ESC, 0, 0);
 	check(!smolov_menu_is_open(ov));
 	smolov_pointer(ov, 0, 100, 50, 0, 0);
 	check(last_x == 92 && last_y == 42 && last_b == 0);
@@ -282,11 +284,11 @@ int main(int argc, char **argv)
 	{
 		int16_t s[2 * 2000];
 
-		smolov_key(ov, K_ESC, 1);	/* Esc: out of the picker */
-		smolov_key(ov, K_ESC, 0);
+		smolov_key(ov, K_ESC, 0, 1);	/* Esc: out of the picker */
+		smolov_key(ov, K_ESC, 0, 0);
 		check(smolov_menu_is_open(ov));
-		smolov_key(ov, K_ESC, 1);	/* and out of the menu */
-		smolov_key(ov, K_ESC, 0);
+		smolov_key(ov, K_ESC, 0, 1);	/* and out of the menu */
+		smolov_key(ov, K_ESC, 0, 0);
 		check(!smolov_menu_is_open(ov));
 		smolov_set_volume(ov, 50, 0);
 		for (int i = 0; i < 2000; i++)

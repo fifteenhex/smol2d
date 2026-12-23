@@ -5,11 +5,17 @@ include toolchain.mk
 demos: backends
 	$(MAKE) -C demos
 
+# The VNC backend wants smolrfb, a header library: next door, or SMOLRFBDIR
+SMOLRFBDIR ?= $(wildcard ../smolrfb)
+
 backends:
 ifdef HAVE_SDL
 	$(MAKE) -C libsmol2dsdl
 endif
 	$(MAKE) -C libsmol2ddrm
+ifneq ($(SMOLRFBDIR),)
+	$(MAKE) -C libsmol2dvnc SMOLRFBDIR=$(abspath $(SMOLRFBDIR))
+endif
 
 # The helpers in the header, checked on the host; no display needed
 test:
@@ -18,5 +24,6 @@ test:
 clean:
 	$(MAKE) -C libsmol2dsdl clean
 	$(MAKE) -C libsmol2ddrm clean
+	rm -f libsmol2dvnc/libsmol2dvnc.a libsmol2dvnc/src/*.o
 	$(MAKE) -C demos clean
 	$(MAKE) -C tests clean

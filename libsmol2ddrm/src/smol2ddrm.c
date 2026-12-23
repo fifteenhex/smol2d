@@ -24,6 +24,7 @@
 #include <smolinput.h>
 
 #include <smol2d.h>
+#include <smol2d_keys.h>
 
 #ifdef SMOL2D_HAVE_SMOLBUS
 #include <smolbus.h>
@@ -2159,6 +2160,95 @@ int smol2d_waitkey(void *backend_cntx, unsigned int timeout)
 
 	/* only a press counts; letting go of the key that got here does not */
 	return got.state == SMOLINPUT_PRESSED;
+}
+
+/*
+ * Events: the keyboard's keys with their codes, and what each says (with
+ * Shift if it is held). No pointer here yet, no resizing a mode that is
+ * the display's, and no sound until smolalsa is in.
+ */
+int smol2d_getevent(void *backend_cntx, struct smol2d_event *event)
+{
+	struct drm_backend *be = backend_cntx;
+	struct smolinput_key got = { 0 };
+	int ret, shift;
+
+	if (!be || !event)
+		return -1;
+	if (!be->haskeyboard)
+		return 0;
+	ret = smolinput_readkey(&be->keyboard, &got);
+	if (ret <= 0)
+		return ret;
+	shift = smolinput_isdown(&be->keyboard, KEY_LEFTSHIFT) ||
+		smolinput_isdown(&be->keyboard, KEY_RIGHTSHIFT);
+	memset(event, 0, sizeof(*event));
+	event->type = SMOL2D_EV_KEY;
+	event->code = got.code;
+	event->keysym = smol2d_code_keysym(got.code, shift);
+	event->down = got.state != SMOLINPUT_RELEASED;
+	return 1;
+}
+
+int smol2d_poll(void *backend_cntx, unsigned int timeout_ms)
+{
+	struct drm_backend *be = backend_cntx;
+	struct pollfd p;
+
+	if (!be)
+		return -1;
+	if (!be->haskeyboard) {
+		if (timeout_ms)
+			poll(NULL, 0, (int)timeout_ms);
+		return 0;
+	}
+	p.fd = be->keyboard.fd;
+	p.events = POLLIN;
+	p.revents = 0;
+	return poll(&p, 1, (int)timeout_ms) > 0;
+}
+
+int smol2d_resize(void *backend_cntx, unsigned int w, unsigned int h)
+{
+	(void)backend_cntx;
+	(void)w;
+	(void)h;
+	return -1;
+}
+
+int smol2d_pointer(void *backend_cntx, int relative, int hide_cursor)
+{
+	(void)backend_cntx;
+	(void)relative;
+	(void)hide_cursor;
+	return -1;
+}
+
+int smol2d_audio_open(void *backend_cntx, double rate)
+{
+	(void)backend_cntx;
+	(void)rate;
+	return -1;
+}
+
+int smol2d_audio_write(void *backend_cntx, const int16_t *lr, size_t frames)
+{
+	(void)backend_cntx;
+	(void)lr;
+	(void)frames;
+	return -1;
+}
+
+void smol2d_audio_gap(void *backend_cntx)
+{
+	(void)backend_cntx;
+}
+
+int smol2d_audio_stats(void *backend_cntx, double *fill_ms)
+{
+	(void)backend_cntx;
+	(void)fill_ms;
+	return -1;
 }
 
 uint64_t smol2d_getticks(void *backend_cntx)

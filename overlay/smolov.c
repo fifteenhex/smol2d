@@ -43,6 +43,7 @@
 #include <time.h>
 
 #include <smol2d.h>
+#include <smol2d_keys.h>
 
 #include "lvgl.h"
 
@@ -183,6 +184,7 @@ struct smolov {
 
 	/* what the machine was told */
 	uint32_t held[OV_HELD];
+	uint16_t heldcode[OV_HELD];
 	int nheld;
 	int shift;
 	unsigned int pbuttons, mbuttons;
@@ -541,29 +543,33 @@ static void ov_release_all(struct smolov *ov)
 {
 	for (int i = 0; i < ov->nheld; i++)
 		if (ov->ops.key)
-			ov->ops.key(ov->ops.user, ov->held[i], 0);
+			ov->ops.key(ov->ops.user, ov->held[i], ov->heldcode[i], 0);
 	ov->nheld = 0;
 	if (ov->mbuttons && ov->ops.pointer) {
-		/* relative: no motion is 0x7FFF each way */
 		if (ov->mrel)
-			ov->ops.pointer(ov->ops.user, ov->mclient, 0x7fff, 0x7fff, 0);
+			ov->ops.pointer(ov->ops.user, ov->mclient, 0, 0, 0, 1);
 		else
-			ov->ops.pointer(ov->ops.user, ov->mclient, ov->mx, ov->my, 0);
+			ov->ops.pointer(ov->ops.user, ov->mclient, ov->mx, ov->my, 0, 0);
 	}
 	ov->mbuttons = 0;
 }
 
-static void ov_held(struct smolov *ov, uint32_t ks, int down)
+static void ov_held(struct smolov *ov, uint32_t ks, uint16_t code, int down)
 {
 	int i;
 
 	for (i = 0; i < ov->nheld; i++)
 		if (ov->held[i] == ks)
 			break;
-	if (down && i == ov->nheld && ov->nheld < OV_HELD)
+	if (down && i == ov->nheld && ov->nheld < OV_HELD) {
+		ov->heldcode[ov->nheld] = code;
 		ov->held[ov->nheld++] = ks;
-	if (!down && i < ov->nheld)
-		ov->held[i] = ov->held[--ov->nheld];
+	}
+	if (!down && i < ov->nheld) {
+		ov->nheld--;
+		ov->held[i] = ov->held[ov->nheld];
+		ov->heldcode[i] = ov->heldcode[ov->nheld];
+	}
 }
 
 static int ov_is_held(const struct smolov *ov, uint32_t ks)
@@ -1777,7 +1783,7 @@ static uint32_t ov_lvkey(uint32_t ks)
 	return 0;
 }
 
-void smolov_key(struct smolov *ov, uint32_t ks, int down)
+void smolov_key(struct smolov *ov, uint32_t ks, uint16_t code, int down)
 {
 	if (ks == 0xffe1 || ks == 0xffe2) {
 		int bit = ks == 0xffe1 ? 1 : 2;
@@ -1806,9 +1812,9 @@ void smolov_key(struct smolov *ov, uint32_t ks, int down)
 	/* a key let go of that the machine never saw go down stays here */
 	if (!down && !ov_is_held(ov, ks))
 		return;
-	ov_held(ov, ks, down);
+	ov_held(ov, ks, code, down);
 	if (ov->ops.key)
-		ov->ops.key(ov->ops.user, ks, down);
+		ov->ops.key(ov->ops.user, ks, code, down);
 }
 
 /* ---- the pointer ---------------------------------------------------------------- */
@@ -1880,7 +1886,21 @@ void smolov_pointer(struct smolov *ov, int client, int x, int y, unsigned int bu
 	ov->mclient = client;
 	ov->mbuttons = buttons;
 	if (ov->ops.pointer)
-		ov->ops.pointer(ov->ops.user, client, x, y, buttons);
+		ov->ops.pointer(ov->ops.user, client, x, y, buttons, relative);
+}
+
+void smolov_event(struct smolov *ov, const struct smol2d_event *ev)
+{
+	switch (ev->type) {
+	case SMOL2D_EV_KEY:
+		smolov_key(ov, ev->keysym, ev->code, ev->down);
+		break;
+	case SMOL2D_EV_POINTER:
+		smolov_pointer(ov, ev->seat, ev->x, ev->y, ev->buttons, ev->relative);
+		break;
+	default:
+		break;
+	}
 }
 
 /* ---- composing ------------------------------------------------------------------- */
@@ -1957,6 +1977,13 @@ int smolov_compose(struct smolov *ov, const uint32_t *pic, int w, int h, int str
 		       (unsigned int)ow * 4, (const uint8_t *)ov->layer, (unsigned int)ow,
 		       (unsigned int)oh, (unsigned int)ow * 4, 0, 0, 1);
 	return changed;
+}
+
+int smolov_recompose(struct smolov *ov)
+{
+	if (!ov->pic)
+		return 0;
+	return smolov_compose(ov, ov->pic, ov->pic_w, ov->pic_h, ov->pic_stride);
 }
 
 const uint32_t *smolov_output(const struct smolov *ov, int *w, int *h)
@@ -2044,8 +2071,8 @@ int smolov_ctl(struct smolov *ov, const char *cmd)
 
 			if (e == p)
 				break;
-			smolov_key(ov, ks, 1);
-			smolov_key(ov, ks, 0);
+			smolov_key(ov, ks, smol2d_keysym_code(ks), 1);
+			smolov_key(ov, ks, smol2d_keysym_code(ks), 0);
 			p = e;
 		}
 	} else if (!strcmp(a, "click") && n == 2) {

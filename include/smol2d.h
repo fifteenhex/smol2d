@@ -383,6 +383,88 @@ int smol2d_getkey(void *backend_cntx, enum smol2d_key *key, int *down);
 /* 0 == non-blocking  */
 int smol2d_waitkey(void *backend_cntx, unsigned int timeout);
 
+/*
+ * Input as events: every key, with what it says and where it is, and the
+ * pointer. smol2d_getkey() is the few keys a game names; this is for a
+ * program that has to pass the keyboard on - an emulator, a terminal, a
+ * menu over either. A backend gives what its input has: a VNC viewer sends
+ * X keysyms, evdev and smolinput have Linux key codes, SDL has both, and
+ * each is filled in from the other where a key has an obvious twin
+ * (smol2d_keys.h). Events and getkey() share one queue, so a program uses
+ * one or the other.
+ */
+enum smol2d_evtype {
+	SMOL2D_EV_NONE,
+	SMOL2D_EV_KEY,
+	SMOL2D_EV_POINTER,
+	/* the display is going (its window was closed) */
+	SMOL2D_EV_QUIT,
+};
+
+/* buttons, as RFB numbers them */
+#define SMOL2D_BUTTON_LEFT	(1u << 0)
+#define SMOL2D_BUTTON_MIDDLE	(1u << 1)
+#define SMOL2D_BUTTON_RIGHT	(1u << 2)
+#define SMOL2D_BUTTON_WHEELUP	(1u << 3)
+#define SMOL2D_BUTTON_WHEELDOWN	(1u << 4)
+
+struct smol2d_event {
+	enum smol2d_evtype type;
+	/* KEY */
+	uint32_t keysym;	/* X11 keysym, 0 if the backend cannot say */
+	uint16_t code;		/* Linux KEY_*, 0 if the backend cannot say */
+	int down;
+	/*
+	 * POINTER: where it is in backbuffer pixels, or with relative set how
+	 * far it moved - a viewer or window that has grabbed the pointer for a
+	 * game (smol2d_pointer()) sends motion, not places.
+	 */
+	int x, y;
+	int relative;
+	unsigned int buttons;
+	/* which of several people at one display it came from (VNC viewers) */
+	int seat;
+};
+
+/* The next event: 1 if there was one, 0 if not */
+int smol2d_getevent(void *backend_cntx, struct smol2d_event *event);
+
+/*
+ * Keep the display going and wait up to timeout_ms for input: a backend with
+ * work of its own between frames (viewers connecting, sound to send) does it
+ * here. 1 if there is an event waiting, 0 if not, negative if the display has
+ * gone.
+ */
+int smol2d_poll(void *backend_cntx, unsigned int timeout_ms);
+
+/*
+ * Ask for a display of w x h. 0 if it followed - the backbuffer is that size
+ * from now on, and textures made before are kept - and -1 if it cannot (a
+ * fixed mode, a viewer that cannot follow), when nothing has changed.
+ */
+int smol2d_resize(void *backend_cntx, unsigned int w, unsigned int h);
+
+/*
+ * How the pointer is wanted: relative (motion, for a game that steers with
+ * the mouse; the display grabs it if it can) or absolute, and whether the
+ * display's own cursor is drawn (hidden when the program draws its own).
+ * 0 if the backend did it, -1 if it has no such thing.
+ */
+int smol2d_pointer(void *backend_cntx, int relative, int hide_cursor);
+
+/*
+ * Sound, where the display has a way to it: interleaved stereo S16 made at
+ * `rate` frames a second on somebody else's clock (an emulated machine's),
+ * played on ours. A backend that has to cross clocks does it (the VNC one
+ * with smolrfb_audio's jitter buffer and resampler). open() is -1 where
+ * there is no sound; gap() says what comes next does not follow on; stats()
+ * says how much is waiting.
+ */
+int smol2d_audio_open(void *backend_cntx, double rate);
+int smol2d_audio_write(void *backend_cntx, const int16_t *lr, size_t frames);
+void smol2d_audio_gap(void *backend_cntx);
+int smol2d_audio_stats(void *backend_cntx, double *fill_ms);
+
 /* Pack up and go home */
 void smol2d_close(void *backend_cntx);
 

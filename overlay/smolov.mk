@@ -6,10 +6,13 @@
 #	SMOLOV_BUILD := build/smolov    # where the objects go
 #	include $(SMOL2DDIR)/overlay/smolov.mk
 #
-#	prog: prog.o $(SMOLOV_LIB)
-#		$(CC) -o $@ prog.o $(SMOLOV_LIB) -lm
+#	prog: prog.o $(SMOLOV_LIB) $(SMOLOV_VNC)
+#		$(CC) -o $@ prog.o $(SMOLOV_LIB) $(SMOLOV_VNC) -lm
 #
-# and compile the program's own sources with $(SMOLOV_CPPFLAGS). The overlay
+# and compile the program's own sources with $(SMOLOV_CPPFLAGS). The display
+# is a smol2d backend, and which one is the link's choice: $(SMOLOV_VNC) is
+# libsmol2dvnc (needs SMOLRFBDIR, a smolrfb checkout), $(SMOLOV_SDL) with
+# $(SMOLOV_SDL_LIBS) is libsmol2dsdl, a window. The overlay
 # is built for the host's C library, like the tools that use it; LVGL's
 # sources are compiled here, into SMOLOV_BUILD, rather than by anything in
 # the LVGL tree, which stays untouched. lv_conf.h is the overlay's own.
@@ -35,19 +38,42 @@ SMOLOV_LVGL_SRC := $(filter-out src/drivers/% src/libs/% src/others/xml/% \
 	src/draw/sw/arm2d/% src/draw/sw/blend/arm2d/% src/draw/sw/blend/helium/% \
 	src/draw/sw/blend/neon/% src/draw/sw/blend/riscv_v/%,$(SMOLOV_LVGL_SRC))
 
-SMOLOV_OBJS := $(SMOLOV_BUILD)/smolov.o \
+SMOLOV_OBJS := $(SMOLOV_BUILD)/smolov.o $(SMOLOV_BUILD)/smolov_show.o \
 	$(addprefix $(SMOLOV_BUILD)/lvgl/,$(SMOLOV_LVGL_SRC:.c=.o))
 SMOLOV_LIB := $(SMOLOV_BUILD)/libsmolov.a
 
 $(SMOLOV_BUILD)/smolov.o: $(SMOLOV_DIR)/smolov.c $(SMOLOV_DIR)/smolov.h \
-		$(SMOLOV_DIR)/lv_conf.h $(SMOL2DDIR)/include/smol2d.h
+		$(SMOLOV_DIR)/lv_conf.h $(SMOL2DDIR)/include/smol2d.h \
+		$(SMOL2DDIR)/include/smol2d_keys.h
 	@mkdir -p $(dir $@)
 	$(SMOLOV_CC) $(SMOLOV_CFLAGS) -Wall -Wextra -Wno-format-truncation $(SMOLOV_CPPFLAGS) -c -o $@ $<
+
+$(SMOLOV_BUILD)/smolov_show.o: $(SMOLOV_DIR)/smolov_show.c $(SMOLOV_DIR)/smolov.h \
+		$(SMOL2DDIR)/include/smol2d.h
+	@mkdir -p $(dir $@)
+	$(SMOLOV_CC) $(SMOLOV_CFLAGS) -Wall -Wextra $(SMOLOV_CPPFLAGS) -c -o $@ $<
 
 # Vendored code: -Wall only, its unused-parameter noise is not ours to fix
 $(SMOLOV_BUILD)/lvgl/%.o: $(LVGLDIR)/%.c $(SMOLOV_DIR)/lv_conf.h
 	@mkdir -p $(dir $@)
 	@$(SMOLOV_CC) $(SMOLOV_CFLAGS) -w $(SMOLOV_CPPFLAGS) -c -o $@ $<
+
+# the backends, built here with the same flags
+SMOLOV_VNC := $(SMOLOV_BUILD)/smol2dvnc.o
+$(SMOLOV_VNC): $(SMOL2DDIR)/libsmol2dvnc/src/smol2dvnc.c $(SMOL2DDIR)/include/smol2d.h \
+		$(SMOL2DDIR)/include/smol2d_keys.h
+	@test -f $(SMOLRFBDIR)/smolrfb.h || { echo "smolov.mk: pass SMOLRFBDIR (a smolrfb checkout)"; exit 1; }
+	@mkdir -p $(dir $@)
+	$(SMOLOV_CC) $(SMOLOV_CFLAGS) -Wall -Wextra -I$(SMOL2DDIR)/include -I$(SMOLRFBDIR) -c -o $@ $<
+
+SMOLOV_SDL := $(SMOLOV_BUILD)/smol2dsdl.o $(SMOLOV_BUILD)/smol2dsdl_show.o
+SMOLOV_SDL_LIBS = $(shell pkg-config --libs sdl3)
+$(SMOLOV_BUILD)/smol2dsdl.o: $(SMOL2DDIR)/libsmol2dsdl/src/smol2dsdl.c $(SMOL2DDIR)/include/smol2d.h
+	@mkdir -p $(dir $@)
+	$(SMOLOV_CC) $(SMOLOV_CFLAGS) -Wall -I$(SMOL2DDIR)/include $(shell pkg-config --cflags sdl3) -c -o $@ $<
+$(SMOLOV_BUILD)/smol2dsdl_show.o: $(SMOL2DDIR)/libsmol2dsdl/src/show.c
+	@mkdir -p $(dir $@)
+	$(SMOLOV_CC) $(SMOLOV_CFLAGS) -Wall -I$(SMOL2DDIR)/include $(shell pkg-config --cflags sdl3) -c -o $@ $<
 
 $(SMOLOV_LIB): $(SMOLOV_OBJS)
 	@rm -f $@

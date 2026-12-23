@@ -1,6 +1,7 @@
 #include <SDL3/SDL.h>
 
 #include <smol2d.h>
+#include <smol2d_keys.h>
 
 #include "show.h"
 
@@ -35,6 +36,16 @@ struct sdl_backend {
 	} keys[32];
 	unsigned int head, tail;
 	struct show *show;
+
+	/* smol2d_getevent(): every key and the mouse, for a program that
+	   passes them on. A program that asks for these has its own use for
+	   Escape, which then no longer closes the window. */
+	struct smol2d_event events[256];
+	unsigned int ehead, etail;
+	bool events_used;
+	unsigned int buttons;
+	SDL_AudioStream *audio;
+	double audio_rate;
 };
 
 static bool showpump(void *cntx);
@@ -608,11 +619,153 @@ static void remember(struct sdl_backend *be, const SDL_Event *event)
 		be->tail = (be->tail + 1) % SDL_arraysize(be->keys);
 }
 
+/* An SDL key as an X keysym: printable keys are their own character */
+static uint32_t sdlkeysym(SDL_Keycode k)
+{
+	switch (k) {
+	case SDLK_ESCAPE: return 0xff1b;
+	case SDLK_RETURN: return 0xff0d;
+	case SDLK_BACKSPACE: return 0xff08;
+	case SDLK_TAB: return 0xff09;
+	case SDLK_DELETE: return 0xffff;
+	case SDLK_INSERT: return 0xff63;
+	case SDLK_HOME: return 0xff50;
+	case SDLK_END: return 0xff57;
+	case SDLK_PAGEUP: return 0xff55;
+	case SDLK_PAGEDOWN: return 0xff56;
+	case SDLK_UP: return 0xff52;
+	case SDLK_DOWN: return 0xff54;
+	case SDLK_LEFT: return 0xff51;
+	case SDLK_RIGHT: return 0xff53;
+	case SDLK_LSHIFT: return 0xffe1;
+	case SDLK_RSHIFT: return 0xffe2;
+	case SDLK_LCTRL: return 0xffe3;
+	case SDLK_RCTRL: return 0xffe4;
+	case SDLK_LALT: return 0xffe9;
+	case SDLK_RALT: return 0xffea;
+	case SDLK_LGUI: return 0xffeb;
+	case SDLK_RGUI: return 0xffec;
+	case SDLK_CAPSLOCK: return 0xffe5;
+	case SDLK_PAUSE: return 0xff13;
+	case SDLK_PRINTSCREEN: return 0xff61;
+	case SDLK_KP_ENTER: return 0xff8d;
+	case SDLK_KP_PLUS: return 0xffab;
+	case SDLK_KP_MINUS: return 0xffad;
+	case SDLK_KP_MULTIPLY: return 0xffaa;
+	case SDLK_KP_DIVIDE: return 0xffaf;
+	case SDLK_KP_PERIOD: return 0xffae;
+	case SDLK_KP_0: return 0xffb0;
+	case SDLK_KP_1: case SDLK_KP_2: case SDLK_KP_3: case SDLK_KP_4: case SDLK_KP_5:
+	case SDLK_KP_6: case SDLK_KP_7: case SDLK_KP_8: case SDLK_KP_9:
+		return 0xffb1 + (uint32_t)(k - SDLK_KP_1);
+	}
+	if (k >= SDLK_F1 && k <= SDLK_F12)
+		return 0xffbe + (uint32_t)(k - SDLK_F1);
+	if (k >= 0x20 && k < 0x7f)
+		return (uint32_t)k;
+	return 0;
+}
+
+static void eventpush(struct sdl_backend *be, const struct smol2d_event *ev)
+{
+	be->events[be->ehead] = *ev;
+	be->ehead = (be->ehead + 1) % SDL_arraysize(be->events);
+	if (be->ehead == be->etail)
+		be->etail = (be->etail + 1) % SDL_arraysize(be->events);
+}
+
+/* The window's pixels to the backbuffer's, which differ once it is scaled */
+static void tobackbuffer(const struct sdl_backend *be, float wx, float wy, int *x, int *y)
+{
+	int ww = 1, wh = 1;
+
+	SDL_GetWindowSize(be->window, &ww, &wh);
+	*x = (int)(wx * (float)be->backbuffer.tex.w / (float)(ww > 0 ? ww : 1));
+	*y = (int)(wy * (float)be->backbuffer.tex.h / (float)(wh > 0 ? wh : 1));
+}
+
+static void rememberevent(struct sdl_backend *be, const SDL_Event *event)
+{
+	struct smol2d_event ev = { 0 };
+	unsigned int bit = 0;
+
+	switch (event->type) {
+	case SDL_EVENT_KEY_DOWN:
+	case SDL_EVENT_KEY_UP:
+		ev.type = SMOL2D_EV_KEY;
+		ev.down = event->type == SDL_EVENT_KEY_DOWN;
+		ev.keysym = sdlkeysym(event->key.key);
+		ev.code = smol2d_keysym_code(ev.keysym);
+		/* what the key says with Shift, as a VNC viewer would send it */
+		if (ev.code && (event->key.mod & SDL_KMOD_SHIFT) && smol2d_code_keysym(ev.code, 1))
+			ev.keysym = smol2d_code_keysym(ev.code, 1);
+		if (!ev.keysym && !ev.code)
+			return;
+		break;
+	case SDL_EVENT_MOUSE_MOTION:
+		ev.type = SMOL2D_EV_POINTER;
+		if (SDL_GetWindowRelativeMouseMode(be->window)) {
+			ev.relative = 1;
+			ev.x = (int)event->motion.xrel;
+			ev.y = (int)event->motion.yrel;
+		} else {
+			tobackbuffer(be, event->motion.x, event->motion.y, &ev.x, &ev.y);
+		}
+		break;
+	case SDL_EVENT_MOUSE_BUTTON_DOWN:
+	case SDL_EVENT_MOUSE_BUTTON_UP:
+		if (event->button.button == SDL_BUTTON_LEFT)
+			bit = SMOL2D_BUTTON_LEFT;
+		else if (event->button.button == SDL_BUTTON_MIDDLE)
+			bit = SMOL2D_BUTTON_MIDDLE;
+		else if (event->button.button == SDL_BUTTON_RIGHT)
+			bit = SMOL2D_BUTTON_RIGHT;
+		if (event->type == SDL_EVENT_MOUSE_BUTTON_DOWN)
+			be->buttons |= bit;
+		else
+			be->buttons &= ~bit;
+		ev.type = SMOL2D_EV_POINTER;
+		if (SDL_GetWindowRelativeMouseMode(be->window))
+			ev.relative = 1;
+		else
+			tobackbuffer(be, event->button.x, event->button.y, &ev.x, &ev.y);
+		break;
+	case SDL_EVENT_MOUSE_WHEEL: {
+		/* a notch is a press and a release, as RFB has it */
+		float mx, my;
+
+		ev.type = SMOL2D_EV_POINTER;
+		SDL_GetMouseState(&mx, &my);
+		tobackbuffer(be, mx, my, &ev.x, &ev.y);
+		ev.relative = SDL_GetWindowRelativeMouseMode(be->window);
+		if (ev.relative)
+			ev.x = ev.y = 0;
+		ev.buttons = be->buttons | (event->wheel.y > 0 ? SMOL2D_BUTTON_WHEELUP :
+					    SMOL2D_BUTTON_WHEELDOWN);
+		eventpush(be, &ev);
+		ev.buttons = be->buttons;
+		eventpush(be, &ev);
+		return;
+	}
+	case SDL_EVENT_QUIT:
+	case SDL_EVENT_WINDOW_CLOSE_REQUESTED:
+		ev.type = SMOL2D_EV_QUIT;
+		break;
+	default:
+		return;
+	}
+	if (ev.type == SMOL2D_EV_POINTER)
+		ev.buttons = be->buttons;
+	eventpush(be, &ev);
+}
+
 static bool takeevent(struct sdl_backend *be, const SDL_Event *event)
 {
 	/* show's own keys, and its window closing, are not the app's business */
 	if (show_key(be->show, event))
 		return false;
+
+	rememberevent(be, event);
 
 	if (event->type == SDL_EVENT_QUIT ||
 	    event->type == SDL_EVENT_WINDOW_CLOSE_REQUESTED)
@@ -626,7 +779,7 @@ static bool takeevent(struct sdl_backend *be, const SDL_Event *event)
 	if (event->type != SDL_EVENT_KEY_DOWN)
 		return false;
 
-	if (event->key.key == SDLK_ESCAPE)
+	if (event->key.key == SDLK_ESCAPE && !be->events_used)
 		be->closing = true;
 
 	return true;
@@ -977,12 +1130,136 @@ int smol2d_present(void *backend_cntx)
 	return be->closing ? 1 : 0;
 }
 
+int smol2d_getevent(void *backend_cntx, struct smol2d_event *event)
+{
+	struct sdl_backend *be = backend_cntx;
+
+	if (!be || !event)
+		return -1;
+	be->events_used = true;
+	if (be->etail == be->ehead)
+		drainevents(be);
+	if (be->etail == be->ehead)
+		return 0;
+	*event = be->events[be->etail];
+	be->etail = (be->etail + 1) % SDL_arraysize(be->events);
+	return 1;
+}
+
+int smol2d_poll(void *backend_cntx, unsigned int timeout_ms)
+{
+	struct sdl_backend *be = backend_cntx;
+	SDL_Event event;
+
+	if (!be)
+		return -1;
+	be->events_used = true;
+	drainevents(be);
+	if (be->etail == be->ehead && timeout_ms && SDL_WaitEventTimeout(&event, (Sint32)timeout_ms))
+		takeevent(be, &event);
+	return be->etail != be->ehead;
+}
+
+/* The window follows: the backbuffer is made again at the new size */
+int smol2d_resize(void *backend_cntx, unsigned int w, unsigned int h)
+{
+	struct sdl_backend *be = backend_cntx;
+	struct sdl_tex t = { 0 };
+
+	if (!be || !w || !h)
+		return -1;
+	if (w == be->backbuffer.tex.w && h == be->backbuffer.tex.h)
+		return 0;
+	if (textureinit(be, &t, NULL, w, h))
+		return -1;
+	if (be->palette && !SDL_SetSurfacePalette(t.surface, be->palette)) {
+		SDL_DestroySurface(t.surface);
+		return fail();
+	}
+	SDL_DestroySurface(be->backbuffer.surface);
+	be->backbuffer.surface = t.surface;
+	be->backbuffer.tex = t.tex;
+	SDL_SetWindowSize(be->window, (int)w, (int)h);
+	return 0;
+}
+
+int smol2d_pointer(void *backend_cntx, int relative, int hide_cursor)
+{
+	struct sdl_backend *be = backend_cntx;
+
+	if (!be)
+		return -1;
+	SDL_SetWindowRelativeMouseMode(be->window, relative != 0);
+	if (hide_cursor)
+		SDL_HideCursor();
+	else
+		SDL_ShowCursor();
+	return 0;
+}
+
+/*
+ * SDL resamples for us; it does not know the source's clock drifts from
+ * ours, so the queue is kept from growing without end by dropping what is
+ * more than a quarter of a second behind.
+ */
+int smol2d_audio_open(void *backend_cntx, double rate)
+{
+	struct sdl_backend *be = backend_cntx;
+	SDL_AudioSpec spec;
+
+	if (!be || rate <= 0)
+		return -1;
+	if (!SDL_InitSubSystem(SDL_INIT_AUDIO))
+		return fail();
+	spec.format = SDL_AUDIO_S16;
+	spec.channels = 2;
+	spec.freq = (int)(rate + 0.5);
+	if (be->audio)
+		SDL_DestroyAudioStream(be->audio);
+	be->audio = SDL_OpenAudioDeviceStream(SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK, &spec, NULL, NULL);
+	if (!be->audio)
+		return fail();
+	be->audio_rate = rate;
+	SDL_ResumeAudioStreamDevice(be->audio);
+	return 0;
+}
+
+int smol2d_audio_write(void *backend_cntx, const int16_t *lr, size_t frames)
+{
+	struct sdl_backend *be = backend_cntx;
+
+	if (!be || !be->audio)
+		return -1;
+	if (SDL_GetAudioStreamQueued(be->audio) > (int)(be->audio_rate * 4 / 4))
+		SDL_ClearAudioStream(be->audio);
+	SDL_PutAudioStreamData(be->audio, lr, (int)(frames * 4));
+	return 0;
+}
+
+void smol2d_audio_gap(void *backend_cntx)
+{
+	(void)backend_cntx;
+}
+
+int smol2d_audio_stats(void *backend_cntx, double *fill_ms)
+{
+	struct sdl_backend *be = backend_cntx;
+
+	if (!be || !be->audio)
+		return -1;
+	if (fill_ms)
+		*fill_ms = SDL_GetAudioStreamQueued(be->audio) / 4 * 1000.0 / be->audio_rate;
+	return 0;
+}
+
 void smol2d_close(void *backend_cntx)
 {
 	struct sdl_backend *be = backend_cntx;
 
 	if (!be)
 		return;
+	if (be->audio)
+		SDL_DestroyAudioStream(be->audio);
 
 	show_close(be->show);
 	SDL_DestroySurface(be->backbuffer.surface);

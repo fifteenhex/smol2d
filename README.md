@@ -97,6 +97,48 @@ without (a VNC server, a window) needs the pass done on the CPU.
 pass: Porter and Duff's over, onto an opaque 0x00RRGGBB frame or onto
 another layer. `make test` checks them.
 
+## The VNC backend (libsmol2dvnc)
+
+smol2d on a VNC socket, through smolrfb (a header library: `SMOLRFBDIR`,
+fpgaslop carries one). Every frame present() puts up goes to every viewer,
+the rows that changed and no more; the drawing is the header's software
+paths over plain memory, in any colourspace. The environment stands in for
+a mode:
+
+    SMOL2D_VNC=<port>          listen there (5900)
+    SMOL2D_VNC_BIND=<addr>     on that address (127.0.0.1 by default)
+    SMOL2D_VNC_SIZE=<w>x<h>    the first size (640x480)
+    SMOL2D_VNC_NAME=<name>     the viewers' title
+
+`smol2d_resize()` changes the size for every viewer that can follow
+(DesktopSize) and says no while one that cannot is connected. Sound goes as
+QEMU's audio extension, which gtk-vnc viewers play, through smolrfb_audio's
+jitter buffer and resampler.
+
+## Events, sound, size and the pointer
+
+For a program that passes input on rather than playing with a few keys (an
+emulator, a menu over one), every backend has:
+
+    smol2d_getevent()     every key, as an X keysym and a Linux key code
+                          (smol2d_keys.h fills in whichever the input lacks),
+                          and the pointer: a place, or motion when grabbed
+    smol2d_poll()         keep the display going and wait for input
+    smol2d_resize()       ask for a display of another size
+    smol2d_pointer()      grab the pointer for relative motion, hide the cursor
+    smol2d_audio_*()      S16 stereo made on somebody else's clock
+
+| Backend | Events           | Resize           | Pointer      | Sound                      |
+| ------- | ---------------- | ---------------- | ------------ | -------------------------- |
+| vnc     | keys, pointer    | yes              | grab, cursor | QEMU audio, clock-crossing |
+| sdl     | keys, pointer    | yes (the window) | grab, cursor | SDL audio stream           |
+| drm     | keys (smolinput) | no (the mode)    | no           | no (smolalsa later)        |
+| nvda    | keys (smolinput) | no               | no           | no                         |
+
+A program written against these runs on whichever backend it is linked
+with: smol68k's machine views use the VNC one on the card host, and the very
+same loop linked with the SDL one is a window on a desktop.
+
 ## The machine overlay (overlay/)
 
 `smolov` frames an emulated or FPGA machine's picture for a person: a
@@ -113,10 +155,10 @@ is down is let go of when the menu opens.
 The bar and the menu are LVGL (v9.5, `/workspace/git/lvgl.git`), drawn as a
 transparent ARGB8888 display of their own and composed over the picture
 with `smol2d_px_over()` - the way lvshell's in-game overlay is drawn, on a
-plane that happens to be a pass on the CPU. Input is X keysyms and pointer
-positions in the composed frame, so any front end can feed it:
-`smolov_rfb.h` is the glue for a smolrfb VNC server, and a native SDL or DRM
-front end only has to turn its events into keysyms.
+plane that happens to be a pass on the CPU. `smolov_show()` puts the
+composed frame on a smol2d display and `smolov_event()` takes that
+display's events, so the backend linked in decides where it appears - VNC
+now, a window or a monitor later - and nothing above it changes.
 
 A machine describes itself with `smolov_drive()`, `smolov_led()`,
 `smolov_text()` and `smolov_setting()`, and is told what to do through
