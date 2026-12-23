@@ -88,3 +88,48 @@ boxes off and on. None of those reach the app.
 Stepping through a frame takes far longer than the frame is meant to last, so
 while show is on the app is given one frame period per frame it presents rather
 than the time of day, and draws what it would have drawn running at speed.
+
+## Composing in software
+
+A display with layers composes an ARGB layer over the one below it; one
+without (a VNC server, a window) needs the pass done on the CPU.
+`smol2d_px_over()`, `smol2d_px_fill_over()` and `smol2d_a8_over()` are that
+pass: Porter and Duff's over, onto an opaque 0x00RRGGBB frame or onto
+another layer. `make test` checks them.
+
+## The machine overlay (overlay/)
+
+`smolov` frames an emulated or FPGA machine's picture for a person: a
+border round it, a status bar under it (drive lamps with the track, power,
+hard disk, frame rate, volume, a line saying what just happened) and a menu
+over it on a hotkey (F12): back, pause where the machine can, reset (asks
+first), insert and eject per drive through a file picker over the machine's
+directories (games with several disks go in all at once), volume and mute,
+the machine's own settings (scale, scanlines, joystick, mouse mode, ...),
+the status bar, and a screenshot. The machine never sees the hotkey or
+anything typed or clicked while the menu is up, and every key it was told
+is down is let go of when the menu opens.
+
+The bar and the menu are LVGL (v9.5, `/workspace/git/lvgl.git`), drawn as a
+transparent ARGB8888 display of their own and composed over the picture
+with `smol2d_px_over()` - the way lvshell's in-game overlay is drawn, on a
+plane that happens to be a pass on the CPU. Input is X keysyms and pointer
+positions in the composed frame, so any front end can feed it:
+`smolov_rfb.h` is the glue for a smolrfb VNC server, and a native SDL or DRM
+front end only has to turn its events into keysyms.
+
+A machine describes itself with `smolov_drive()`, `smolov_led()`,
+`smolov_text()` and `smolov_setting()`, and is told what to do through
+`struct smolov_ops` (key, pointer, reset, pause, insert, command, volume);
+an action it has no callback for is left out of the menu. `smolov_ctl()`
+takes the overlay's own control-file commands (`volume N`, `mute on|off`,
+`menu on|off`, `bar on|off`, `pad N`, `shot [FILE]`, `dump FILE`,
+`key KEYSYM...`, `click X Y`), and `smolov_audio()` applies the volume to
+S16 stereo with a ramp.
+
+    cd overlay && make LVGLDIR=/path/to/lvgl check
+
+builds the library and `smolov_test`, which drives the menu the way a viewer
+would over a test card, checks what the machine was and was not told, and
+leaves a PNG of each step in `overlay/test-out/`. A host program includes
+`overlay/smolov.mk` (see the top of it) for the objects and flags.

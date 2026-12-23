@@ -1,0 +1,54 @@
+# smolov.mk - the overlay and the LVGL it draws with, for a host program's
+# Makefile to include:
+#
+#	SMOL2DDIR := ../smol2d          # this checkout
+#	LVGLDIR   := ../lvgl            # an LVGL v9.5 tree (/workspace/git/lvgl.git)
+#	SMOLOV_BUILD := build/smolov    # where the objects go
+#	include $(SMOL2DDIR)/overlay/smolov.mk
+#
+#	prog: prog.o $(SMOLOV_LIB)
+#		$(CC) -o $@ prog.o $(SMOLOV_LIB) -lm
+#
+# and compile the program's own sources with $(SMOLOV_CPPFLAGS). The overlay
+# is built for the host's C library, like the tools that use it; LVGL's
+# sources are compiled here, into SMOLOV_BUILD, rather than by anything in
+# the LVGL tree, which stays untouched. lv_conf.h is the overlay's own.
+
+SMOLOV_DIR := $(SMOL2DDIR)/overlay
+SMOLOV_BUILD ?= build/smolov
+SMOLOV_CC ?= $(CC)
+SMOLOV_CFLAGS ?= -O2 -g
+
+SMOLOV_CPPFLAGS := -I$(SMOLOV_DIR) -I$(SMOL2DDIR)/include -I$(LVGLDIR) \
+	-DLV_CONF_INCLUDE_SIMPLE
+
+# Everything under src except what lv_conf.h cannot turn on anyway: the
+# window-system drivers, the third party decoders and engines, and the
+# other GPUs' draw units. What is left is mostly guarded by LV_USE_* and
+# compiles to nothing.
+SMOLOV_LVGL_SRC := $(patsubst $(LVGLDIR)/%,%,$(wildcard $(LVGLDIR)/src/*.c \
+	$(LVGLDIR)/src/*/*.c $(LVGLDIR)/src/*/*/*.c $(LVGLDIR)/src/*/*/*/*.c))
+SMOLOV_LVGL_SRC := $(filter-out src/drivers/% src/libs/% src/others/xml/% \
+	src/others/test/% src/debugging/test/% src/draw/nema_gfx/% src/draw/nxp/% \
+	src/draw/vg_lite/% src/draw/opengles/% src/draw/renesas/% src/draw/sdl/% \
+	src/draw/dma2d/% src/draw/espressif/% src/draw/eve/% src/draw/nanovg/% \
+	src/draw/sw/arm2d/% src/draw/sw/blend/arm2d/% src/draw/sw/blend/helium/% \
+	src/draw/sw/blend/neon/% src/draw/sw/blend/riscv_v/%,$(SMOLOV_LVGL_SRC))
+
+SMOLOV_OBJS := $(SMOLOV_BUILD)/smolov.o \
+	$(addprefix $(SMOLOV_BUILD)/lvgl/,$(SMOLOV_LVGL_SRC:.c=.o))
+SMOLOV_LIB := $(SMOLOV_BUILD)/libsmolov.a
+
+$(SMOLOV_BUILD)/smolov.o: $(SMOLOV_DIR)/smolov.c $(SMOLOV_DIR)/smolov.h \
+		$(SMOLOV_DIR)/lv_conf.h $(SMOL2DDIR)/include/smol2d.h
+	@mkdir -p $(dir $@)
+	$(SMOLOV_CC) $(SMOLOV_CFLAGS) -Wall -Wextra -Wno-format-truncation $(SMOLOV_CPPFLAGS) -c -o $@ $<
+
+# Vendored code: -Wall only, its unused-parameter noise is not ours to fix
+$(SMOLOV_BUILD)/lvgl/%.o: $(LVGLDIR)/%.c $(SMOLOV_DIR)/lv_conf.h
+	@mkdir -p $(dir $@)
+	@$(SMOLOV_CC) $(SMOLOV_CFLAGS) -w $(SMOLOV_CPPFLAGS) -c -o $@ $<
+
+$(SMOLOV_LIB): $(SMOLOV_OBJS)
+	@rm -f $@
+	$(AR) rcs $@ $^

@@ -1311,4 +1311,152 @@ static inline void smol2d_px_copy_rot180(void *dst, unsigned int dstpitch,
 	}
 }
 
+/*
+ * Composing, for a display that is software.
+ *
+ * Everything above carries alpha and never blends, because a display with
+ * layers composes them. Some displays have no layers: a VNC server sends one
+ * picture, and a window on somebody's desktop is one texture. There the
+ * composing is a pass on the CPU, and these are it - an ARGB8888 layer over
+ * whatever is below, which is what a plane would have done.
+ *
+ * "Over" is Porter and Duff's: the layer's alpha says how much of it covers
+ * the pixel, and what shows through is the rest of what was there. Below an
+ * opaque destination (a game's frame, 0x00RRGGBB with the top byte ignored)
+ * the result is opaque; below another layer the alphas combine, so a menu
+ * can be built up in a layer of its own and composed once.
+ */
+static inline uint32_t smol2d_argb_over(uint32_t dst, uint32_t src)
+{
+	uint32_t sa = src >> 24, da, oa, r, g, b;
+
+	if (sa == 255)
+		return src;
+	if (sa == 0)
+		return dst;
+
+	da = dst >> 24;
+	if (da == 255) {
+		uint32_t ia = 255 - sa;
+
+		r = (((src >> 16) & 255) * sa + ((dst >> 16) & 255) * ia + 127) / 255;
+		g = (((src >> 8) & 255) * sa + ((dst >> 8) & 255) * ia + 127) / 255;
+		b = ((src & 255) * sa + (dst & 255) * ia + 127) / 255;
+
+		return 0xff000000u | (r << 16) | (g << 8) | b;
+	}
+
+	/* Below is a layer: out = src + dst * (1 - sa), alpha and all */
+	da = da * (255 - sa) / 255;
+	oa = sa + da;
+	r = (((src >> 16) & 255) * sa + ((dst >> 16) & 255) * da) / oa;
+	g = (((src >> 8) & 255) * sa + ((dst >> 8) & 255) * da) / oa;
+	b = ((src & 255) * sa + (dst & 255) * da) / oa;
+
+	return (oa << 24) | (r << 16) | (g << 8) | b;
+}
+
+/* The same over an opaque frame, whose top byte is not alpha at all */
+static inline uint32_t smol2d_argb_over_opaque(uint32_t dst, uint32_t src)
+{
+	return smol2d_argb_over(dst | 0xff000000u, src) & 0x00ffffffu;
+}
+
+/*
+ * A layer over a 32bpp destination at x, y, clipped to it. opaque says what
+ * the destination is: 0x00RRGGBB frame pixels (1) or another ARGB8888 layer
+ * (0). Strides in bytes, as everywhere.
+ */
+static inline void smol2d_px_over(uint8_t *dst, unsigned int dstw,
+				  unsigned int dsth, unsigned int dststride,
+				  const uint8_t *src, unsigned int srcw,
+				  unsigned int srch, unsigned int srcstride,
+				  int x, int y, int opaque)
+{
+	unsigned int w = srcw, h = srch, row, col, sx = 0, sy = 0;
+	int cx = x, cy = y;
+
+	if (!smol2d_rect_clip(&cx, &cy, &w, &h, dstw, dsth))
+		return;
+	sx = (unsigned int)(cx - x);
+	sy = (unsigned int)(cy - y);
+
+	for (row = 0; row < h; row++) {
+		const uint32_t *from = (const uint32_t *)(src + (size_t)(sy + row) * srcstride) + sx;
+		uint32_t *to = (uint32_t *)(dst + (size_t)(cy + row) * dststride) + cx;
+
+		for (col = 0; col < w; col++) {
+			uint32_t p = from[col];
+
+			if (!(p >> 24))
+				continue;
+			to[col] = opaque ? smol2d_argb_over_opaque(to[col], p) :
+					   smol2d_argb_over(to[col], p);
+		}
+	}
+}
+
+/* A rectangle of one ARGB colour over a 32bpp destination, clipped */
+static inline void smol2d_px_fill_over(uint8_t *dst, unsigned int dstw,
+				       unsigned int dsth, unsigned int dststride,
+				       int x, int y, unsigned int w, unsigned int h,
+				       uint32_t argb, int opaque)
+{
+	unsigned int row, col;
+
+	if (!smol2d_rect_clip(&x, &y, &w, &h, dstw, dsth))
+		return;
+
+	if ((argb >> 24) == 255 || ((argb >> 24) == 0 && !opaque)) {
+		smol2d_px_fill(dst, dstw, dsth, dststride, 4, x, y, w, h,
+			       opaque ? argb & 0x00ffffffu : argb);
+		return;
+	}
+
+	for (row = 0; row < h; row++) {
+		uint32_t *to = (uint32_t *)(dst + (size_t)(y + (int)row) * dststride) + x;
+
+		for (col = 0; col < w; col++)
+			to[col] = opaque ? smol2d_argb_over_opaque(to[col], argb) :
+					   smol2d_argb_over(to[col], argb);
+	}
+}
+
+/*
+ * A coverage mask - one byte a pixel, how much of each pixel a shape covers,
+ * which is what a font rasteriser makes - drawn in one colour over a 32bpp
+ * destination, clipped. The colour's own alpha scales the coverage.
+ */
+static inline void smol2d_a8_over(uint8_t *dst, unsigned int dstw,
+				  unsigned int dsth, unsigned int dststride,
+				  const uint8_t *cov, unsigned int covw,
+				  unsigned int covh, unsigned int covstride,
+				  int x, int y, uint32_t argb, int opaque)
+{
+	unsigned int w = covw, h = covh, row, col, sx, sy;
+	uint32_t ca = argb >> 24;
+	int cx = x, cy = y;
+
+	if (!smol2d_rect_clip(&cx, &cy, &w, &h, dstw, dsth))
+		return;
+	sx = (unsigned int)(cx - x);
+	sy = (unsigned int)(cy - y);
+
+	for (row = 0; row < h; row++) {
+		const uint8_t *from = cov + (size_t)(sy + row) * covstride + sx;
+		uint32_t *to = (uint32_t *)(dst + (size_t)(cy + row) * dststride) + cx;
+
+		for (col = 0; col < w; col++) {
+			uint32_t a = from[col] * ca / 255;
+			uint32_t p;
+
+			if (!a)
+				continue;
+			p = (a << 24) | (argb & 0x00ffffffu);
+			to[col] = opaque ? smol2d_argb_over_opaque(to[col], p) :
+					   smol2d_argb_over(to[col], p);
+		}
+	}
+}
+
 #endif /* __SMOL2D_H */

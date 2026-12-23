@@ -396,6 +396,50 @@ static void test_colours(void)
 	check(smol2d_colour_pixel(SMOL2D_CS_RGB565, &half) == 0xfc01);
 }
 
+/*
+ * The software display's composing: over an opaque frame, over another
+ * layer, a fill and a coverage mask, and the clipping on all four sides.
+ */
+static void test_over(void)
+{
+	uint32_t frame[4 * 3], layer[3 * 2];
+	uint8_t cov[3 * 2] = { 0, 128, 255, 255, 128, 0 };
+	unsigned int i;
+
+	/* the ends: nothing over, all over */
+	check(smol2d_argb_over_opaque(0x123456, 0x00ffffff) == 0x123456);
+	check(smol2d_argb_over_opaque(0x123456, 0xffabcdef) == 0xabcdef);
+	/* half of white over black is mid grey, and opaque */
+	check(smol2d_argb_over_opaque(0x000000, 0x80ffffff) == 0x808080);
+	/* over a layer: half over nothing keeps its colour and its alpha */
+	check(smol2d_argb_over(0x00000000, 0x80ff0000) == 0x80ff0000);
+	/* half over half is three quarters */
+	check((smol2d_argb_over(0x800000ff, 0x80ff0000) >> 24) == 0xbf);
+
+	for (i = 0; i < 12; i++)
+		frame[i] = 0x000000;
+	for (i = 0; i < 6; i++)
+		layer[i] = i & 1 ? 0xffffffff : 0x00ffffff;
+	/* at (2, 2): one column and one row of it land */
+	smol2d_px_over((uint8_t *)frame, 4, 3, 16, (const uint8_t *)layer, 3, 2, 12, 2, 2, 1);
+	check(frame[2 * 4 + 2] == 0x000000 && frame[2 * 4 + 3] == 0xffffff);
+	check(frame[1 * 4 + 3] == 0x000000);
+	/* at (-1, -1): the layer's bottom right corner lands at (0, 0) */
+	smol2d_px_over((uint8_t *)frame, 4, 3, 16, (const uint8_t *)layer, 3, 2, 12, -1, -1, 1);
+	check(frame[0] == 0x000000 && frame[1] == 0xffffff && frame[4] == 0x000000);
+
+	for (i = 0; i < 12; i++)
+		frame[i] = 0x000000;
+	smol2d_px_fill_over((uint8_t *)frame, 4, 3, 16, 1, 1, 9, 9, 0x80ffffff, 1);
+	check(frame[0] == 0x000000 && frame[5] == 0x808080 && frame[11] == 0x808080);
+
+	for (i = 0; i < 12; i++)
+		frame[i] = 0x000000;
+	smol2d_a8_over((uint8_t *)frame, 4, 3, 16, cov, 3, 2, 3, 0, 0, 0xff00ff00, 1);
+	check(frame[0] == 0x000000 && frame[1] == 0x008000 && frame[2] == 0x00ff00);
+	check(frame[4] == 0x00ff00 && frame[6] == 0x000000 && frame[3] == 0x000000);
+}
+
 int main(void)
 {
 	static const unsigned int depths[] = { 1, 2, 4 };
@@ -414,6 +458,7 @@ int main(void)
 	}
 
 	test_alpha_carried();
+	test_over();
 
 	if (failures) {
 		printf("%u checks failed\n", failures);
