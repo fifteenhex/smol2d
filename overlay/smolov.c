@@ -103,7 +103,7 @@ enum ov_kind {
 };
 
 /* what an LVGL event asked for, done after the input device returns */
-enum ov_act { A_NONE, A_ACTIVATE, A_BACK, A_JUMP };
+enum ov_act { A_NONE, A_ACTIVATE, A_BACK, A_ESC, A_JUMP };
 
 struct ov_entry {
 	char name[256];
@@ -996,8 +996,16 @@ static void ov_place(struct smolov *ov)
 		h = 100;
 	lv_obj_set_pos(ov->dim, ov->pic_x, ov->pic_y);
 	lv_obj_set_size(ov->dim, ov->pic_w, ov->pic_h);
-	lv_obj_set_size(ov->panel, w, h);
 	lv_obj_set_pos(ov->panel, (ov->ow - w) / 2, (ov->oh - barh - h) / 2);
+	if (w != lv_obj_get_width(ov->panel) || h != lv_obj_get_height(ov->panel)) {
+		/* a new size (the picture's changed): keep the focus in view */
+		lv_obj_t *f = lv_group_get_focused(ov->grp);
+
+		lv_obj_set_size(ov->panel, w, h);
+		lv_obj_update_layout(ov->panel);
+		if (f && ov->open)
+			lv_obj_scroll_to_view(f, LV_ANIM_OFF);
+	}
 	lv_obj_align(ov->badge, LV_ALIGN_TOP_MID, 0, ov->pic_y + 12);
 }
 
@@ -1020,7 +1028,9 @@ static void ov_row_event(lv_event_t *e)
 		if (k == LV_KEY_RIGHT || k == LV_KEY_LEFT) {
 			ov->act = A_ACTIVATE;
 			ov->act_dir = k == LV_KEY_RIGHT ? 1 : -1;
-		} else if (k == LV_KEY_ESC || k == LV_KEY_BACKSPACE) {
+		} else if (k == LV_KEY_ESC) {
+			ov->act = A_ESC;
+		} else if (k == LV_KEY_BACKSPACE) {
 			ov->act = A_BACK;
 		} else if (k == LV_KEY_HOME || k == LV_KEY_END || (k > ' ' && k < 0x7f) ||
 			   k == 0xff55 || k == 0xff56) {
@@ -1227,7 +1237,7 @@ static void ov_page(struct smolov *ov, enum ov_page page, int focus)
 		if (!ov->nrows)
 			ov_row(ov, R_NONE, 0, LV_SYMBOL_WARNING, "Nothing here", NULL, C_DIM);
 		ov_set_text(ov->hint, LV_SYMBOL_UP LV_SYMBOL_DOWN " choose    Enter insert    "
-			    LV_SYMBOL_LEFT " back    Esc menu");
+			    LV_SYMBOL_LEFT " up    Esc menu");
 		break;
 	}
 	}
@@ -1503,11 +1513,22 @@ static void ov_shot(struct smolov *ov, const char *path, int whole)
 		smolov_toast(ov, "Saved %s", path);
 }
 
-static void ov_back(struct smolov *ov)
+/* The main page, on the row that led to the page being left */
+static void ov_to_main(struct smolov *ov)
 {
 	int focus = 0, d = ov->pdrive;
 	enum ov_page was = ov->page;
 
+	ov_page(ov, P_MAIN, 0);
+	for (int i = 0; i < ov->nrows; i++)
+		if ((was == P_PICK && ov_ri[i].kind == R_DRIVE && ov_ri[i].arg == d) ||
+		    (was == P_CONFIRM && ov_ri[i].kind == R_RESET))
+			focus = i;
+	lv_group_focus_obj(ov_ri[focus].obj);
+}
+
+static void ov_back(struct smolov *ov)
+{
 	if (ov->page == P_MAIN) {
 		ov_menu(ov, 0);
 		return;
@@ -1531,13 +1552,7 @@ static void ov_back(struct smolov *ov)
 		ov_page(ov, P_PICK, 0);
 		return;
 	}
-	/* back onto the row that was left */
-	ov_page(ov, P_MAIN, 0);
-	for (int i = 0; i < ov->nrows; i++)
-		if ((was == P_PICK && ov_ri[i].kind == R_DRIVE && ov_ri[i].arg == d) ||
-		    (was == P_CONFIRM && ov_ri[i].kind == R_RESET))
-			focus = i;
-	lv_group_focus_obj(ov_ri[focus].obj);
+	ov_to_main(ov);
 }
 
 static void ov_activate(struct smolov *ov, int row, int dir)
@@ -1725,6 +1740,13 @@ static void ov_do(struct smolov *ov)
 		break;
 	case A_BACK:
 		ov_back(ov);
+		break;
+	case A_ESC:
+		/* out of a page altogether: the picker's directories are Left's */
+		if (ov->page == P_PICK)
+			ov_to_main(ov);
+		else
+			ov_back(ov);
 		break;
 	case A_JUMP:
 		ov_jump(ov, ov->act_key);

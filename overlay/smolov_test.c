@@ -282,10 +282,12 @@ int main(int argc, char **argv)
 	{
 		int16_t s[2 * 2000];
 
-		smolov_key(ov, K_ESC, 1);
+		smolov_key(ov, K_ESC, 1);	/* Esc: out of the picker */
 		smolov_key(ov, K_ESC, 0);
-		smolov_key(ov, K_ESC, 1);
+		check(smolov_menu_is_open(ov));
+		smolov_key(ov, K_ESC, 1);	/* and out of the menu */
 		smolov_key(ov, K_ESC, 0);
+		check(!smolov_menu_is_open(ov));
 		smolov_set_volume(ov, 50, 0);
 		for (int i = 0; i < 2000; i++)
 			s[2 * i] = s[2 * i + 1] = 10000;

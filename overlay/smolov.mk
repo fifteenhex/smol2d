@@ -51,4 +51,5 @@ $(SMOLOV_BUILD)/lvgl/%.o: $(LVGLDIR)/%.c $(SMOLOV_DIR)/lv_conf.h
 
 $(SMOLOV_LIB): $(SMOLOV_OBJS)
 	@rm -f $@
-	$(AR) rcs $@ $^
+	@$(AR) rcs $@ $^
+	@echo "  AR      $@"
