@@ -7,3 +7,6 @@
 [submodule "smolinput"]
 	path = smolinput
 	url = https://github.com/fifteenhex/smolinput.git
+[submodule "smolrfb"]
+	path = smolrfb
+	url = ../smolrfb.git

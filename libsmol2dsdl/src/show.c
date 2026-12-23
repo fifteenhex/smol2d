@@ -1,5 +1,7 @@
 #include <SDL3/SDL.h>
 
+#include <smol2d.h>
+
 #include "show.h"
 
 #define SEP		4	/* between the two panes */
@@ -35,6 +37,7 @@ struct show {
 	uint8_t *before;		/* the target as it was, to tell what changed */
 	Uint32 lut[256];		/* the palette, ready to write into the trace */
 	unsigned int w, h;
+	unsigned int bpp;		/* of the target, bytes */
 
 	unsigned int step;		/* calls between stops, 0 to only stop at present */
 	unsigned int delay;		/* ms to hold a stop */
@@ -115,9 +118,26 @@ static void resync(struct show *s)
 	buildlut(s);
 
 	for (y = 0; y < s->h; y++)
-		SDL_memcpy(s->before + (size_t)y * s->w,
+		SDL_memcpy(s->before + (size_t)y * s->w * s->bpp,
 			   (const uint8_t *)s->target->pixels + (size_t)y * s->target->pitch,
-			   s->w);
+			   (size_t)s->w * s->bpp);
+}
+
+/* A target pixel as the trace shows it: through the palette, or as it is */
+static Uint32 colourof(const struct show *s, Uint32 pixel)
+{
+	const SDL_PixelFormatDetails *details;
+	Uint8 red, green, blue;
+
+	if (s->bpp == 1)
+		return s->lut[pixel & 0xff];
+
+	details = SDL_GetPixelFormatDetails(s->target->format);
+	if (!details)
+		return SDL_MapSurfaceRGB(s->trace, 0xff, 0xff, 0xff);
+
+	SDL_GetRGB(pixel, details, NULL, &red, &green, &blue);
+	return SDL_MapSurfaceRGB(s->trace, red, green, blue);
 }
 
 /*
@@ -161,6 +181,7 @@ struct show *show_open(SDL_Surface *target, bool (*pump)(void *cntx), void *cntx
 	s->target = target;
 	s->w = (unsigned int)target->w;
 	s->h = (unsigned int)target->h;
+	s->bpp = SDL_BYTESPERPIXEL(target->format);
 	s->pump = pump;
 	s->cntx = cntx;
 	s->delay = delay ? (unsigned int)SDL_atoi(delay) : DEFAULT_DELAY;
@@ -208,7 +229,7 @@ struct show *show_open(SDL_Surface *target, bool (*pump)(void *cntx), void *cntx
 	SDL_SetTextureScaleMode(s->frametex, SDL_SCALEMODE_NEAREST);
 	SDL_SetTextureScaleMode(s->tracetex, SDL_SCALEMODE_NEAREST);
 
-	s->before = SDL_malloc((size_t)s->w * s->h);
+	s->before = SDL_malloc((size_t)s->w * s->h * s->bpp);
 	if (!s->before)
 		goto err;
 
@@ -339,16 +360,19 @@ static void traced(struct show *s, const SDL_Rect *r)
 	for (y = r->y; y < r->y + r->h; y++) {
 		const uint8_t *now = (const uint8_t *)s->target->pixels +
 				     (size_t)y * s->target->pitch;
-		uint8_t *was = s->before + (size_t)y * s->w;
+		uint8_t *was = s->before + (size_t)y * s->w * s->bpp;
 		Uint32 *to = (Uint32 *)((uint8_t *)s->trace->pixels +
 					(size_t)y * s->trace->pitch);
 
 		for (x = r->x; x < r->x + r->w; x++) {
-			if (now[x] == was[x])
+			uint8_t *old = was + (size_t)x * s->bpp;
+			Uint32 pixel = smol2d_px_get(now + (size_t)x * s->bpp, s->bpp);
+
+			if (pixel == smol2d_px_get(old, s->bpp))
 				continue;
 
-			was[x] = now[x];
-			to[x] = s->lut[now[x]];
+			smol2d_px_put(old, s->bpp, pixel);
+			to[x] = colourof(s, pixel);
 			s->changed++;
 		}
 	}

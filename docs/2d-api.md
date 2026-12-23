@@ -15,16 +15,17 @@ In the tree:
 
 - Pipelines: `pipeline_create/params/run/destroy`, the description consumed at
   create time, the structural and dynamic split, per-op targets resolved once.
-- Ops: `FILL`, `BLIT`, `SPRITES`, `SCROLL`, `TILES`, each with an optional mask
-  and a raster op, and colour keys on blit sources.
+- Ops: `FILL` and `BLIT`, each with an optional mask and a raster op, and
+  colour keys on blit sources.
 - Damage: the drm backend keeps the changed rectangles per buffer, copies only
   those into the scanout buffer, and passes the same list to the kernel as
   `DIRTYFB` for drivers that keep their own copy of the screen.
-- One colourspace, `C8`, with the pixel loops as static inlines in the header.
+- Five colourspaces, `C8`, `RGB565`, `ARGB8888`, `ARGB4444` and `ARGB1555`,
+  with the pixel loops as static inlines in the header.
 - A visualiser in the SDL backend, `SMOL2D_SHOW`, that draws what each op went
   over, what actually changed, and what the damage would be.
 
-Still a plan: the rest of the colourspaces, `CLIP` and `PALETTE` as ops,
+Still a plan: `SPRITES`, `SCROLL` and `TILES`, `CLIP` and `PALETTE` as ops,
 `LINE`, `getcaps()`, `flush()` and asynchronous execution, `tex_map()`, and
 palette banks for the narrow indexed modes. Clipping is backend state today
 (`smol2d_setclip`) rather than an op.

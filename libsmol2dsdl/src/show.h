@@ -36,6 +36,7 @@ enum show_kind {
 struct show *show_open(SDL_Surface *target, bool (*pump)(void *cntx), void *cntx);
 void show_close(struct show *show);
 
+/* What an op went over; what it changed is worked out by looking */
 void show_call(struct show *show, const SDL_Surface *dst, enum show_kind kind,
 	       int x, int y, unsigned int w, unsigned int h);
 void show_present(struct show *show);
