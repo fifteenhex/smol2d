@@ -148,42 +148,14 @@ emulator, a menu over one), every backend has:
 | nvda    | keys (smolinput) | no               | no           | no                         |
 
 A program written against these runs on whichever backend it is linked
-with: smol68k's machine views use the VNC one on the card host, and the very
-same loop linked with the SDL one is a window on a desktop.
+with: the fpgaslop machines' views (fpgaslop-gui) use the VNC one on the
+card host, and the very same loop linked with the SDL one is a window on a
+desktop.
 
-## The machine overlay (overlay/)
+## The machine overlay
 
-`smolov` frames an emulated or FPGA machine's picture for a person: a
-border round it, a status bar under it (drive lamps with the track, power,
-hard disk, frame rate, volume, a line saying what just happened) and a menu
-over it on a hotkey (F12): back, pause where the machine can, reset (asks
-first), insert and eject per drive through a file picker over the machine's
-directories (games with several disks go in all at once), volume and mute,
-the machine's own settings (scale, scanlines, joystick, mouse mode, ...),
-the status bar, and a screenshot. The machine never sees the hotkey or
-anything typed or clicked while the menu is up, and every key it was told
-is down is let go of when the menu opens.
-
-The bar and the menu are LVGL (v9.5, `/workspace/git/lvgl.git`), drawn as a
-transparent ARGB8888 display of their own and composed over the picture
-with `smol2d_px_over()` - the way lvshell's in-game overlay is drawn, on a
-plane that happens to be a pass on the CPU. `smolov_show()` puts the
-composed frame on a smol2d display and `smolov_event()` takes that
-display's events, so the backend linked in decides where it appears - VNC
-now, a window or a monitor later - and nothing above it changes.
-
-A machine describes itself with `smolov_drive()`, `smolov_led()`,
-`smolov_text()` and `smolov_setting()`, and is told what to do through
-`struct smolov_ops` (key, pointer, reset, pause, insert, command, volume);
-an action it has no callback for is left out of the menu. `smolov_ctl()`
-takes the overlay's own control-file commands (`volume N`, `mute on|off`,
-`menu on|off`, `bar on|off`, `pad N`, `shot [FILE]`, `dump FILE`,
-`key KEYSYM...`, `click X Y`), and `smolov_audio()` applies the volume to
-S16 stereo with a ramp.
-
-    cd overlay && make LVGLDIR=/path/to/lvgl check
-
-builds the library and `smolov_test`, which drives the menu the way a viewer
-would over a test card, checks what the machine was and was not told, and
-leaves a PNG of each step in `overlay/test-out/`. A host program includes
-`overlay/smolov.mk` (see the top of it) for the objects and flags.
+The frame, status bar and menu that used to be `overlay/` here (smolov, drawn
+with LVGL) are in fpgaslop-gui now (`gitolite3@gitolite:fpgaslop-gui.git`),
+with the rest of the fpgaslop machines' display glue; its history came with
+it. What it needs from smol2d is what any program gets: the software
+composing helpers, the events, and a backend (libsmol2dvnc on a card host).
