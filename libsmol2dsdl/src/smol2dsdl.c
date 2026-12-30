@@ -227,11 +227,6 @@ int smol2d_setpalette(void *backend_cntx, const struct smol2d_palette *palette)
 	return 0;
 }
 
-/*
- * The window is the right way up, and an app developed against this backend
- * wants to see what it drew rather than a compensation for a panel that is not
- * here. Asking for the turn is not an error, it just does not happen.
- */
 /* The window is its own size; SDL would scale, but nothing asks it to yet */
 int smol2d_setsource(void *backend_cntx, unsigned int w, unsigned int h)
 {
@@ -241,6 +236,11 @@ int smol2d_setsource(void *backend_cntx, unsigned int w, unsigned int h)
 	return -1;
 }
 
+/*
+ * The window is the right way up, and an app developed against this backend
+ * wants to see what it drew rather than a compensation for a panel that is not
+ * here. Asking for the turn is not an error, it just does not happen.
+ */
 int smol2d_setrotation(void *backend_cntx, unsigned int degrees)
 {
 	if (!backend_cntx)
@@ -1024,6 +1024,7 @@ int smol2d_waitkey(void *backend_cntx, unsigned int timeout)
 {
 	struct sdl_backend *be = backend_cntx;
 	SDL_Event event;
+	Uint64 deadline;
 	bool key;
 
 	if (!be)
@@ -1034,10 +1035,16 @@ int smol2d_waitkey(void *backend_cntx, unsigned int timeout)
 	if (key || !timeout)
 		return key;
 
-	while (SDL_WaitEventTimeout(&event, (Sint32)timeout)) {
+	/* by the clock: events that are not keys do not start the wait again */
+	deadline = SDL_GetTicks() + timeout;
+	for (;;) {
+		Uint64 now = SDL_GetTicks();
+
+		if (now >= deadline ||
+		    !SDL_WaitEventTimeout(&event, (Sint32)(deadline - now)))
+			break;
 		if (takeevent(be, &event))
 			return 1;
-
 		if (be->closing)
 			break;
 	}
@@ -1251,8 +1258,9 @@ int smol2d_audio_write(void *backend_cntx, const int16_t *lr, size_t frames)
 
 	if (!be || !be->audio)
 		return -1;
+	/* a quarter of a second behind already: drop this, not what is queued */
 	if (SDL_GetAudioStreamQueued(be->audio) > (int)(be->audio_rate * 4 / 4))
-		SDL_ClearAudioStream(be->audio);
+		return 0;
 	SDL_PutAudioStreamData(be->audio, lr, (int)(frames * 4));
 	return 0;
 }
