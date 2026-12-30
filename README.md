@@ -94,8 +94,8 @@ The three are rarely the same size, which is the point of showing them: a fill
 through a mask goes over the whole clip, changes a handful of pixels, and gets
 reported as damage covering everything.
 
-Space pauses, the right arrow takes one step, d and o turn the damage and op
-boxes off and on. None of those reach the app.
+In the inspector's window, space pauses, the right arrow takes one step, and
+d and o turn the damage and op boxes off and on.
 
 Stepping through a frame takes far longer than the frame is meant to last, so
 while show is on the app is given one frame period per frame it presents rather

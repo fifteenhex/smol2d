@@ -17,7 +17,8 @@ static int surface_import(struct drm_backend *be, struct drm_tex *t,
 	uint8_t bpp = smol2ddrm_surfacebpp(be->cs, fourcc);
 	void *mapped;
 
-	if (surface->fd < 0 || !surface->width || !surface->height) {
+	if (surface->fd < 0 || !surface->width || !surface->height ||
+	    surface->width > 0xffff || surface->height > 0xffff) {
 		printf("smol2d: no surface to draw into\n");
 		return -1;
 	}
@@ -123,7 +124,8 @@ int smol2d_init_surfaces(void **backend_cntx, enum smol2d_colourspace cs,
 		if (!smol2ddrm_ring_live(be)) {
 			printf("smol2d: no way to say a frame is finished, so using one buffer of %u\n",
 			       nsurfaces);
-			be->nscanout = 1;
+			while (be->nscanout > 1)
+				smol2ddrm_tex_release(be, &be->scanout[--be->nscanout]);
 		}
 	}
 

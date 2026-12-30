@@ -80,7 +80,8 @@ bool smol2ddrm_ge_reaches(const struct drm_backend *be, const struct drm_tex *sr
 	return be->hasge && dst->ge.handle && (!src || src->ge.handle);
 }
 
-static void ge_freepresentjobs(struct drm_backend *be)
+/* The present blits name the backbuffer, so they go when it does */
+void smol2ddrm_ge_freepresentjobs(struct drm_backend *be)
 {
 	unsigned int i;
 
@@ -99,7 +100,7 @@ void smol2ddrm_ge_close(struct drm_backend *be)
 	if (be->ge.fd < 0)
 		return;
 
-	ge_freepresentjobs(be);
+	smol2ddrm_ge_freepresentjobs(be);
 	for (i = 0; i < be->nscanout; i++)
 		smol2ddrm_ge_unregister(be, &be->scanout[i]);
 	smol2ddrm_ge_unregister(be, &be->backbuffer);
@@ -311,7 +312,7 @@ int smol2ddrm_ge_present(struct drm_backend *be, struct drm_tex *dst,
 	int ret;
 
 	if (be->presentjobrot180 != be->rot180)
-		ge_freepresentjobs(be);
+		smol2ddrm_ge_freepresentjobs(be);
 	be->presentjobrot180 = be->rot180;
 
 	libge_filljob_blit_copy(&op, 0, 0, 0, 0, dst->tex.w - 1, dst->tex.h - 1,

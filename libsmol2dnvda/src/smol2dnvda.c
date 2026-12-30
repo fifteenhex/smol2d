@@ -71,12 +71,13 @@ struct nvda_backend {
 	struct smolnvda_bo scanbo[NSCAN];
 	struct smolnvda_surf scansurf[NSCAN];
 	unsigned int nscan, front;
+	bool flipping;			/* a flip asked for and not yet landed */
 	bool modeset_done;
 
 	/* the palette-expanded frame the card reads */
 	struct smolnvda_bo stage;
 	struct smolnvda_surf stagesurf;
-	unsigned int stagew, stageh, stagepitch;
+	unsigned int stagepitch;
 
 	/* what the program draws into */
 	struct nvda_tex back;
@@ -299,13 +300,13 @@ int smol2d_init(void **backend_cntx, enum smol2d_colourspace cs)
 					       &be->scan[i]);
 		if (ret)
 			break;
-		if (smoldrm_mmapdumbbuffer(&be->scan[i]))
+		if (smoldrm_mmapdumbbuffer(&be->scan[i]) ||
+		    smoldrm_addfbdumbbuffer(&be->scan[i]) ||
+		    smolnvda_bo_wrap(&be->nv, &be->scanbo[i],
+				     be->scan[i].dmcb.handle)) {
+			smoldrm_cleanupdumbbuffer(&be->scan[i]);
 			break;
-		if (smoldrm_addfbdumbbuffer(&be->scan[i]))
-			break;
-		if (smolnvda_bo_wrap(&be->nv, &be->scanbo[i],
-				     be->scan[i].dmcb.handle))
-			break;
+		}
 		be->scansurf[i].bo = &be->scanbo[i];
 		be->scansurf[i].width = be->mode.hdisplay;
 		be->scansurf[i].height = be->mode.vdisplay;
@@ -375,6 +376,21 @@ int smol2d_init_surfaces(void **backend_cntx, enum smol2d_colourspace cs,
 	return -ENOSYS;
 }
 
+/* Until the last flip has landed */
+static void flip_wait(struct nvda_backend *be)
+{
+	uint32_t type = 0;
+	int ret;
+
+	while (be->flipping) {
+		ret = smoldrm_readevent(be->card, &type, NULL);
+		if (ret == -EINTR)
+			continue;
+		if (ret || type == DRM_EVENT_FLIP_COMPLETE)
+			be->flipping = false;
+	}
+}
+
 /*
  * The frame the program draws into, and the staging buffer behind it.
  *
@@ -392,7 +408,10 @@ int smol2d_init_surfaces(void **backend_cntx, enum smol2d_colourspace cs,
 int smol2d_setsource(void *backend_cntx, unsigned int w, unsigned int h)
 {
 	struct nvda_backend *be = backend_cntx;
+	struct smolnvda_bo stage = { 0 };
+	unsigned int pitch;
 	uint32_t domain;
+	uint8_t *pixels;
 	int ret;
 
 	if (!be || !w || !h)
@@ -400,40 +419,46 @@ int smol2d_setsource(void *backend_cntx, unsigned int w, unsigned int h)
 	if (w > be->mode.hdisplay || h > be->mode.vdisplay)
 		return -EINVAL;
 
-	free(be->back.pixels);
-	be->back.pixels = calloc((size_t)w * h, 1);
-	if (!be->back.pixels)
+	/* the new frame and staging buffer first, so a failure changes nothing */
+	pixels = calloc((size_t)w * h, 1);
+	if (!pixels)
 		return -ENOMEM;
-	be->back.tex.w = w;
-	be->back.tex.h = h;
 
-	if (be->stage.handle) {
-		smolnvda_bo_free(&be->nv, &be->stage);
-		memset(&be->stage, 0, sizeof(be->stage));
-	}
-
-	be->stagew = w;
-	be->stageh = h;
-	be->stagepitch = smolnvda_blit_src_pitch(w, 4);
-
+	pitch = smolnvda_blit_src_pitch(w, 4);
 	domain = (be->nv.pushbuf_domains & NOUVEAU_GEM_DOMAIN_GART) ?
 		 NOUVEAU_GEM_DOMAIN_GART : NOUVEAU_GEM_DOMAIN_VRAM;
 
-	ret = smolnvda_bo_new(&be->nv, &be->stage, domain,
+	ret = smolnvda_bo_new(&be->nv, &stage, domain,
 			      smolnvda_blit_src_size(w, h, 4), 0);
 	if (!ret)
-		ret = smolnvda_bo_map(&be->nv, &be->stage);
+		ret = smolnvda_bo_map(&be->nv, &stage);
 	if (ret) {
 		printf("smol2dnvda: no staging buffer for %ux%u: %d\n",
 		       w, h, ret);
+		if (stage.handle)
+			smolnvda_bo_free(&be->nv, &stage);
+		free(pixels);
 		return ret;
 	}
-	memset(be->stage.map, 0, smolnvda_blit_src_size(w, h, 4));
+	memset(stage.map, 0, smolnvda_blit_src_size(w, h, 4));
 
+	/* the card may still be reading the old staging buffer */
+	flip_wait(be);
+	free(be->back.pixels);
+	if (be->stage.handle) {
+		smolnvda_bo_cpu_prep(&be->nv, &be->stage, true);
+		smolnvda_bo_free(&be->nv, &be->stage);
+	}
+
+	be->back.pixels = pixels;
+	be->back.tex.w = w;
+	be->back.tex.h = h;
+	be->stage = stage;
+	be->stagepitch = pitch;
 	be->stagesurf.bo = &be->stage;
 	be->stagesurf.width = w;
 	be->stagesurf.height = h;
-	be->stagesurf.pitch = be->stagepitch;
+	be->stagesurf.pitch = pitch;
 	be->stagesurf.cpp = 4;
 
 	printf("smol2dnvda: %ux%u stretched to %ux%u by the card, staging in "
@@ -470,6 +495,29 @@ int smol2d_setpalette(void *backend_cntx, const struct smol2d_palette *palette)
 					     palette->colours[i].g,
 					     palette->colours[i].b);
 	return 0;
+}
+
+/* Only the backbuffer, which present() reads whole every frame */
+uint8_t *smol2d_tex_map(void *backend_cntx, struct smol2d_tex *tex,
+			unsigned int *stride)
+{
+	struct nvda_backend *be = backend_cntx;
+	struct nvda_tex *t = (struct nvda_tex *)tex;
+
+	if (!be || t != &be->back || !t->pixels || !stride)
+		return NULL;
+	*stride = t->tex.w;
+	return t->pixels;
+}
+
+int smol2d_tex_touch(void *backend_cntx, struct smol2d_tex *tex,
+		     const struct smol2d_rect *rect)
+{
+	struct nvda_backend *be = backend_cntx;
+
+	if (!be || !rect)
+		return -EINVAL;
+	return tex == &be->back.tex ? 0 : -ENOSYS;
 }
 
 int smol2d_tex_load(void *backend_cntx, struct smol2d_tex *tex,
@@ -615,6 +663,9 @@ int smol2d_present(void *backend_cntx)
 
 	back = (be->front + 1) % be->nscan;
 
+	/* the buffer about to be drawn may still be on screen until then */
+	flip_wait(be);
+
 	smol2d_c8_expand32(be->stage.map, be->stagepitch, be->back.pixels,
 			   be->back.tex.w, be->back.tex.w, be->back.tex.h,
 			   be->lut);
@@ -659,25 +710,19 @@ int smol2d_present(void *backend_cntx)
 		be->modeset_done = true;
 	} else if (be->nscan > 1) {
 		/*
-		 * Wait for vblank, then flip.
-		 *
-		 * The flip is requested without DRM_MODE_PAGE_FLIP_EVENT, so
-		 * there is no completion to read - which means a second flip
-		 * issued while the first is still pending comes back EBUSY.
-		 * Waiting for vblank first both paces the loop to the refresh
-		 * rate and keeps that from happening.  EBUSY is still handled
-		 * rather than returned: a dropped frame is not a reason to
-		 * stop, and treating it as one would end the game.
+		 * The flip lands on the next vblank and says so with an event,
+		 * which the next present waits for. EBUSY is a dropped frame
+		 * rather than a reason to stop.
 		 */
-		smoldrm_waitforvblank(be->card);
-		ret = smoldrm_pageflip(be->card, be->crtc_id,
-				       be->scan[back].fbid);
+		ret = smoldrm_pageflip_event(be->card, be->crtc_id,
+					     be->scan[back].fbid, 0);
 		if (ret && errno != EBUSY)
 			return ret;
 		if (ret) {
 			be->dropped++;
 			return 0;	/* keep the same front buffer */
 		}
+		be->flipping = true;
 	}
 
 	be->front = back;
@@ -691,34 +736,10 @@ uint64_t smol2d_getticks(void *backend_cntx)
 	return be ? now_ms() - be->t0_ms : 0;
 }
 
-static enum smol2d_key whichkey(uint16_t code)
-{
-	switch (code) {
-	case KEY_SPACE:		return SMOL2D_KEY_SPACE;
-	case KEY_UP:		return SMOL2D_KEY_UP;
-	case KEY_DOWN:		return SMOL2D_KEY_DOWN;
-	case KEY_LEFT:		return SMOL2D_KEY_LEFT;
-	case KEY_RIGHT:		return SMOL2D_KEY_RIGHT;
-	case KEY_ENTER:
-	case KEY_KPENTER:	return SMOL2D_KEY_ENTER;
-	case KEY_ESC:		return SMOL2D_KEY_ESC;
-	case KEY_LEFTCTRL:
-	case KEY_RIGHTCTRL:	return SMOL2D_KEY_CTRL;
-	case KEY_LEFTSHIFT:
-	case KEY_RIGHTSHIFT:	return SMOL2D_KEY_SHIFT;
-	case KEY_LEFTALT:
-	case KEY_RIGHTALT:	return SMOL2D_KEY_ALT;
-	case KEY_TAB:		return SMOL2D_KEY_TAB;
-	case KEY_Y:		return SMOL2D_KEY_Y;
-	case KEY_N:		return SMOL2D_KEY_N;
-	default:		return SMOL2D_KEY_OTHER;
-	}
-}
-
 int smol2d_getkey(void *backend_cntx, enum smol2d_key *key, int *down)
 {
 	struct nvda_backend *be = backend_cntx;
-	struct smolinput_key got;
+	struct smolinput_key got = { 0 };
 	int ret;
 
 	if (!be || !key || !down)
@@ -731,7 +752,7 @@ int smol2d_getkey(void *backend_cntx, enum smol2d_key *key, int *down)
 		return ret;
 
 	/* a key that repeats has not been let go, so it is still down */
-	*key = whichkey(got.code);
+	*key = smol2d_code_key(got.code);
 	*down = got.state != SMOLINPUT_RELEASED;
 	return 1;
 }
@@ -850,6 +871,8 @@ void smol2d_close(void *backend_cntx)
 	if (be->haskeyboard)
 		smolinput_close(&be->keyboard);
 
+	flip_wait(be);
+
 	if (be->nvopen) {
 		if (be->stage.handle)
 			smolnvda_bo_free(&be->nv, &be->stage);
@@ -861,10 +884,8 @@ void smol2d_close(void *backend_cntx)
 	if (be->modeset_done)
 		smoldrm_resetcrtc(be->card, be->crtc_id);
 
-	for (i = 0; i < be->nscan; i++) {
-		smoldrm_rmfbdumbbuffer(&be->scan[i]);
+	for (i = 0; i < be->nscan; i++)
 		smoldrm_cleanupdumbbuffer(&be->scan[i]);
-	}
 
 	if (be->nvopen)
 		smolnvda_close(&be->nv);
@@ -903,7 +924,7 @@ int smol2d_setrotation(void *c, unsigned int degrees)
 {
 	return degrees ? -ENOSYS : 0;
 }
-int smol2d_park(void *c) { return -ENOSYS; }
+int smol2d_park(void *c) { return c ? 0 : -EINVAL; }
 int smol2d_setframerate(void *c, unsigned int fps) { return -ENOSYS; }
 int smol2d_pipeline_create(void *c, const struct smol2d_op *ops,
 			   unsigned int nops, struct smol2d_pipeline **p)

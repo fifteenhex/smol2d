@@ -173,27 +173,6 @@ int smol2d_poll(void *backend_cntx, unsigned int timeout_ms)
 	return be->qt != be->qh;
 }
 
-/* the few keys a game names */
-static enum smol2d_key whichkey(uint32_t keysym)
-{
-	switch (keysym) {
-	case ' ': return SMOL2D_KEY_SPACE;
-	case 0xff52: case 0xff97: return SMOL2D_KEY_UP;
-	case 0xff54: case 0xff99: return SMOL2D_KEY_DOWN;
-	case 0xff51: case 0xff96: return SMOL2D_KEY_LEFT;
-	case 0xff53: case 0xff98: return SMOL2D_KEY_RIGHT;
-	case 0xff0d: case 0xff8d: return SMOL2D_KEY_ENTER;
-	case 0xff1b: return SMOL2D_KEY_ESC;
-	case 0xffe3: case 0xffe4: return SMOL2D_KEY_CTRL;
-	case 0xffe1: case 0xffe2: return SMOL2D_KEY_SHIFT;
-	case 0xffe9: case 0xffea: return SMOL2D_KEY_ALT;
-	case 0xff09: return SMOL2D_KEY_TAB;
-	case 'y': case 'Y': return SMOL2D_KEY_Y;
-	case 'n': case 'N': return SMOL2D_KEY_N;
-	}
-	return SMOL2D_KEY_OTHER;
-}
-
 int smol2d_getkey(void *backend_cntx, enum smol2d_key *key, int *down)
 {
 	struct smol2d_event ev;
@@ -204,7 +183,7 @@ int smol2d_getkey(void *backend_cntx, enum smol2d_key *key, int *down)
 	while ((rc = smol2d_getevent(backend_cntx, &ev)) == 1) {
 		if (ev.type != SMOL2D_EV_KEY)
 			continue;
-		*key = whichkey(ev.keysym);
+		*key = smol2d_code_key(smol2d_keysym_code(ev.keysym));
 		*down = ev.down;
 		return 1;
 	}
@@ -346,8 +325,13 @@ int smol2d_init(void **backend_cntx, enum smol2d_colourspace cs)
 	be->bpp = smol2d_cs_bpp(cs);
 	if ((e = getenv("SMOL2D_VNC")) && atoi(e) > 0)
 		port = atoi(e);
-	if ((e = getenv("SMOL2D_VNC_SIZE")))
-		sscanf(e, "%ux%u", &w, &h);
+	if ((e = getenv("SMOL2D_VNC_SIZE")) &&
+	    (sscanf(e, "%ux%u", &w, &h) != 2 || !w || !h ||
+	     w > SMOLRFB_MAX_DIM || h > SMOLRFB_MAX_DIM)) {
+		fprintf(stderr, "smol2d: SMOL2D_VNC_SIZE=%s is not a size up to %ux%u\n",
+			e, SMOLRFB_MAX_DIM, SMOLRFB_MAX_DIM);
+		goto err;
+	}
 	if (texinit(be, &be->bb, w, h) || fbsize(be, w, h))
 		goto err;
 	be->bb.builtin = 1;
@@ -400,22 +384,36 @@ void smol2d_close(void *backend_cntx)
 int smol2d_resize(void *backend_cntx, unsigned int w, unsigned int h)
 {
 	struct vnc_backend *be = backend_cntx;
+	size_t n = (size_t)w * h;
+	uint32_t *fb, *prev;
 	struct vnc_tex t;
 
 	if (!be || !w || !h || w > SMOLRFB_MAX_DIM || h > SMOLRFB_MAX_DIM)
 		return -1;
+	fb = be->fb;
+	prev = be->prev;
 	if (w == be->bb.tex.w && h == be->bb.tex.h)
 		return 0;
 	if (texinit(be, &t, w, h))
 		return -1;
-	if (fbsize(be, w, h)) {
-		free(t.px);
-		return -1;
+
+	/* the old framebuffer stays smolrfb's until it takes the new size */
+	if (n > be->fbcap) {
+		fb = calloc(n, 4);
+		prev = calloc(n, 4);
+		if (!fb || !prev)
+			goto err;
 	}
-	if (smolrfb_resize(&be->rfb, (int)w, (int)h, be->fb) != 0) {
-		free(t.px);
-		return -1;
+	if (smolrfb_resize(&be->rfb, (int)w, (int)h, fb) != 0)
+		goto err;
+	if (fb != be->fb) {
+		free(be->fb);
+		free(be->prev);
+		be->fb = fb;
+		be->prev = prev;
+		be->fbcap = n;
 	}
+
 	free(be->bb.px);
 	be->bb.px = t.px;
 	be->bb.stride = t.stride;
@@ -423,6 +421,14 @@ int smol2d_resize(void *backend_cntx, unsigned int w, unsigned int h)
 	be->bb.tex.h = h;
 	be->have_prev = 0;
 	return 0;
+
+err:
+	if (fb != be->fb) {
+		free(fb);
+		free(prev);
+	}
+	free(t.px);
+	return -1;
 }
 
 int smol2d_setsource(void *backend_cntx, unsigned int w, unsigned int h)
@@ -491,6 +497,24 @@ void smol2d_tex_destroy(void *backend_cntx, struct smol2d_tex *tex)
 		return;
 	free(t->px);
 	free(t);
+}
+
+uint8_t *smol2d_tex_map(void *backend_cntx, struct smol2d_tex *tex,
+			unsigned int *stride)
+{
+	struct vnc_tex *t = (struct vnc_tex *)tex;
+
+	if (!backend_cntx || !t || !stride)
+		return NULL;
+	*stride = t->stride;
+	return t->px;
+}
+
+/* present() compares every row against the last frame, so nothing to note */
+int smol2d_tex_touch(void *backend_cntx, struct smol2d_tex *tex,
+		     const struct smol2d_rect *rect)
+{
+	return backend_cntx && tex && rect ? 0 : -1;
 }
 
 int smol2d_tex_load(void *backend_cntx, struct smol2d_tex *tex, const uint8_t *pixels)
@@ -815,7 +839,8 @@ int smol2d_present(void *backend_cntx)
 		uint64_t now = now_ns();
 
 		while (now < be->next) {
-			smol2d_poll(be, (unsigned int)((be->next - now) / 1000000ull));
+			/* rounded up: 0 would spin for the last millisecond */
+			smol2d_poll(be, (unsigned int)((be->next - now + 999999ull) / 1000000ull));
 			now = now_ns();
 		}
 		be->next += be->period;

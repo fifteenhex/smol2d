@@ -14,6 +14,7 @@
 #ifndef NOLIBC
 #include <fcntl.h>
 #include <poll.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
@@ -56,6 +57,8 @@
 
 /* how long to wait on the interrupt before asking the engine directly */
 #define VEU_WAIT_MS	200
+/* and how many times to ask it after that before giving up on it */
+#define VEU_SPIN_MAX	100000
 
 struct veu {
 	int fd;
@@ -127,43 +130,25 @@ static unsigned long parse_hex(const char *s)
 /* /dev/uioN for the first device called name, or -1 */
 static int uio_find(const char *name, unsigned int *index)
 {
-	char path[64], buf[64], dev[16];
+	char path[64], buf[64];
 	unsigned int i;
 
 	for (i = 0; i < 32; i++) {
-		int n = 0;
-
-		/* no snprintf in every environment this builds in */
-		path[0] = '\0';
-		strcat(path, "/sys/class/uio/uio");
-		n = strlen(path);
-		if (i < 10) {
-			path[n++] = '0' + i;
-		} else {
-			path[n++] = '0' + i / 10;
-			path[n++] = '0' + i % 10;
-		}
-		path[n] = '\0';
-		strcat(path, "/name");
-
+		snprintf(path, sizeof(path), "/sys/class/uio/uio%u/name", i);
 		if (slurp(path, buf, sizeof(buf)) < 0)
 			continue;
 		if (strncmp(buf, name, strlen(name)))
 			continue;
 
-		dev[0] = '\0';
-		strcat(dev, "/dev/uio");
-		n = strlen(dev);
-		if (i < 10) {
-			dev[n++] = '0' + i;
-		} else {
-			dev[n++] = '0' + i / 10;
-			dev[n++] = '0' + i % 10;
-		}
-		dev[n] = '\0';
-
+		/*
+		 * Never block on the interrupt: a missed one would wedge the
+		 * frame loop for good, and the engine's own busy bit is always
+		 * there to ask. poll() does the waiting, reads only drain what
+		 * has arrived.
+		 */
+		snprintf(path, sizeof(path), "/dev/uio%u", i);
 		*index = i;
-		return open(dev, O_RDWR);
+		return open(path, O_RDWR | O_NONBLOCK);
 	}
 
 	return -1;
@@ -173,20 +158,9 @@ static int uio_map_info(unsigned int uio, unsigned int map, const char *what,
 			unsigned long *out)
 {
 	char path[80], buf[32];
-	int n;
 
-	path[0] = '\0';
-	strcat(path, "/sys/class/uio/uio");
-	n = strlen(path);
-	path[n++] = '0' + uio;
-	path[n] = '\0';
-	strcat(path, "/maps/map");
-	n = strlen(path);
-	path[n++] = '0' + map;
-	path[n] = '\0';
-	strcat(path, "/");
-	strcat(path, what);
-
+	snprintf(path, sizeof(path), "/sys/class/uio/uio%u/maps/map%u/%s", uio,
+		 map, what);
 	if (slurp(path, buf, sizeof(buf)) < 0)
 		return -1;
 
@@ -212,13 +186,6 @@ struct veu *veu_open(void)
 	if (uio_map_info(uio, 1, "addr", &phys) ||
 	    uio_map_info(uio, 1, "size", &size) || !phys || !size)
 		goto fail;
-
-	/*
-	 * Never block on the interrupt: a missed one would wedge the frame
-	 * loop for good, and the engine's own busy bit is always there to
-	 * ask. poll() does the waiting, reads only drain what has arrived.
-	 */
-	fcntl(v->fd, F_SETFL, fcntl(v->fd, F_GETFL, 0) | O_NONBLOCK);
 
 	p = mmap(NULL, VEU_REGS_SIZE, PROT_READ | PROT_WRITE, MAP_SHARED,
 		 v->fd, 0);
@@ -265,9 +232,13 @@ void veu_close(struct veu *v)
 
 void *veu_staging(struct veu *v, size_t bytes, uint32_t *phys)
 {
-	size_t off = (v->mem_used + 1023) & ~(size_t)1023;
+	size_t off;
 
-	if (!v || !v->mem || off + bytes > v->mem_size)
+	if (!v || !v->mem)
+		return NULL;
+
+	off = (v->mem_used + 1023) & ~(size_t)1023;
+	if (off + bytes > v->mem_size)
 		return NULL;
 
 	v->mem_used = off + bytes;
@@ -350,6 +321,8 @@ int veu_wait(struct veu *v)
 	struct pollfd pfd;
 	uint32_t count;
 	int32_t arm = 1;
+	unsigned int spins = 0;
+	bool busy;
 
 	if (!v || !v->regs)
 		return -1;
@@ -366,8 +339,10 @@ int veu_wait(struct veu *v)
 	pfd.revents = 0;
 	poll(&pfd, 1, VEU_WAIT_MS);
 
-	while (veu_read(v, VEU_STAR) & 1)
+	while ((busy = veu_read(v, VEU_STAR) & 1) && spins++ < VEU_SPIN_MAX)
 		;
+	if (busy)
+		veu_write(v, VEU_BSRR, 0x100);	/* it has stopped answering */
 
 	while (read(v->fd, &count, sizeof(count)) == (int)sizeof(count))
 		;			/* drain, so the next wait is this job's */
@@ -377,12 +352,11 @@ int veu_wait(struct veu *v)
 	veu_write(v, VEU_EVTR, veu_read(v, VEU_EVTR) & ~1u);
 
 	/* uio_pdrv_genirq masks the line in its handler; put it back */
-	if (write(v->fd, &arm, sizeof(arm)) != (int)sizeof(arm))
-		;			/* nothing useful to do about it */
+	(void)!write(v->fd, &arm, sizeof(arm));
 
 	v->running = false;
 
-	return 0;
+	return busy ? -1 : 0;
 }
 
 /*
@@ -395,30 +369,13 @@ uint32_t veu_fb_phys(unsigned int card, uint32_t fbid)
 	static char buf[8192];
 	char path[64], want[32];
 	const char *p;
-	int n;
 
-	path[0] = '\0';
-	strcat(path, "/sys/kernel/debug/dri/");
-	n = strlen(path);
-	path[n++] = '0' + (card % 10);
-	path[n] = '\0';
-	strcat(path, "/framebuffer");
-
+	snprintf(path, sizeof(path), "/sys/kernel/debug/dri/%u/framebuffer", card);
 	if (slurp(path, buf, sizeof(buf)) <= 0)
 		return 0;
 
 	/* find "framebuffer[<id>]:" and take the dma_addr under it */
-	want[0] = '\0';
-	strcat(want, "framebuffer[");
-	n = strlen(want);
-	if (fbid >= 100)
-		want[n++] = '0' + (fbid / 100) % 10;
-	if (fbid >= 10)
-		want[n++] = '0' + (fbid / 10) % 10;
-	want[n++] = '0' + fbid % 10;
-	want[n] = '\0';
-	strcat(want, "]:");
-
+	snprintf(want, sizeof(want), "framebuffer[%u]:", fbid);
 	p = strstr(buf, want);
 	if (!p)
 		return 0;

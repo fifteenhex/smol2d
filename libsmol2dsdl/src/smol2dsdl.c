@@ -227,11 +227,6 @@ int smol2d_setpalette(void *backend_cntx, const struct smol2d_palette *palette)
 	return 0;
 }
 
-/*
- * The window is the right way up, and an app developed against this backend
- * wants to see what it drew rather than a compensation for a panel that is not
- * here. Asking for the turn is not an error, it just does not happen.
- */
 /* The window is its own size; SDL would scale, but nothing asks it to yet */
 int smol2d_setsource(void *backend_cntx, unsigned int w, unsigned int h)
 {
@@ -241,6 +236,11 @@ int smol2d_setsource(void *backend_cntx, unsigned int w, unsigned int h)
 	return -1;
 }
 
+/*
+ * The window is the right way up, and an app developed against this backend
+ * wants to see what it drew rather than a compensation for a panel that is not
+ * here. Asking for the turn is not an error, it just does not happen.
+ */
 int smol2d_setrotation(void *backend_cntx, unsigned int degrees)
 {
 	if (!backend_cntx)
@@ -606,74 +606,6 @@ int smol2d_tex_renderto(void *backend_cntx, struct smol2d_tex *tex, struct smol2
 	return 0;
 }
 
-/* the few a game names, out of everything SDL can report */
-static enum smol2d_key whichkey(SDL_Keycode code)
-{
-	switch (code) {
-	case SDLK_SPACE:
-		return SMOL2D_KEY_SPACE;
-	case SDLK_UP:
-		return SMOL2D_KEY_UP;
-	case SDLK_DOWN:
-		return SMOL2D_KEY_DOWN;
-	case SDLK_LEFT:
-		return SMOL2D_KEY_LEFT;
-	case SDLK_RIGHT:
-		return SMOL2D_KEY_RIGHT;
-	case SDLK_RETURN:
-	case SDLK_KP_ENTER:
-		return SMOL2D_KEY_ENTER;
-	case SDLK_ESCAPE:
-		return SMOL2D_KEY_ESC;
-	case SDLK_LCTRL:
-	case SDLK_RCTRL:
-		return SMOL2D_KEY_CTRL;
-	case SDLK_LSHIFT:
-	case SDLK_RSHIFT:
-		return SMOL2D_KEY_SHIFT;
-	case SDLK_LALT:
-	case SDLK_RALT:
-		return SMOL2D_KEY_ALT;
-	case SDLK_TAB:
-		return SMOL2D_KEY_TAB;
-	case SDLK_Y:
-		return SMOL2D_KEY_Y;
-	case SDLK_N:
-		return SMOL2D_KEY_N;
-	case SDLK_0 ... SDLK_9:
-		return (enum smol2d_key)(SMOL2D_KEY_0 + (code - SDLK_0));
-	case SDLK_COMMA:
-		return SMOL2D_KEY_COMMA;
-	case SDLK_PERIOD:
-		return SMOL2D_KEY_PERIOD;
-	case SDLK_MINUS:
-	case SDLK_KP_MINUS:
-		return SMOL2D_KEY_MINUS;
-	case SDLK_EQUALS:
-	case SDLK_KP_PLUS:
-		return SMOL2D_KEY_EQUALS;
-	default:
-		return SMOL2D_KEY_OTHER;
-	}
-}
-
-/*
- * Events arrive when SDL feels like handing them over, which is not when the
- * app asks, so they wait here until it does. The oldest goes first, and if the
- * app is not keeping up the oldest is what gets dropped.
- */
-static void remember(struct sdl_backend *be, const SDL_Event *event)
-{
-	unsigned int next = (be->head + 1) % SDL_arraysize(be->keys);
-
-	be->keys[be->head].key = whichkey(event->key.key);
-	be->keys[be->head].down = event->type == SDL_EVENT_KEY_DOWN;
-	be->head = next;
-
-	if (be->head == be->tail)
-		be->tail = (be->tail + 1) % SDL_arraysize(be->keys);
-}
-
 /* An SDL key as an X keysym: printable keys are their own character */
 static uint32_t sdlkeysym(SDL_Keycode k)
 {
@@ -719,6 +651,24 @@ static uint32_t sdlkeysym(SDL_Keycode k)
 	if (k >= 0x20 && k < 0x7f)
 		return (uint32_t)k;
 	return 0;
+}
+
+/*
+ * Events arrive when SDL feels like handing them over, which is not when the
+ * app asks, so they wait here until it does. The oldest goes first, and if the
+ * app is not keeping up the oldest is what gets dropped.
+ */
+static void remember(struct sdl_backend *be, const SDL_Event *event)
+{
+	unsigned int next = (be->head + 1) % SDL_arraysize(be->keys);
+	uint16_t code = smol2d_keysym_code(sdlkeysym(event->key.key));
+
+	be->keys[be->head].key = smol2d_code_key(code);
+	be->keys[be->head].down = event->type == SDL_EVENT_KEY_DOWN;
+	be->head = next;
+
+	if (be->head == be->tail)
+		be->tail = (be->tail + 1) % SDL_arraysize(be->keys);
 }
 
 static void eventpush(struct sdl_backend *be, const struct smol2d_event *ev)
@@ -884,6 +834,46 @@ struct smol2d_pipeline {
 	unsigned int nops;
 };
 
+/*
+ * Where an op's surfaces are now. Worked out again on every run: a resize
+ * replaces the backbuffer's surface.
+ */
+static int ready_op(struct pipeline_op *r, const struct smol2d_op *op)
+{
+	const struct sdl_tex *dst = (const struct sdl_tex *)op->dst;
+
+	if (!dst || SDL_MUSTLOCK(dst->surface))
+		return -1;
+
+	r->pixels = dst->surface->pixels;
+	r->w = (unsigned int)dst->surface->w;
+	r->h = (unsigned int)dst->surface->h;
+	r->stride = (unsigned int)dst->surface->pitch;
+	r->bpp = SDL_BYTESPERPIXEL(dst->surface->format);
+	r->surface = dst->surface;
+
+	switch (op->type) {
+	case SMOL2D_OP_FILL:
+		return 0;
+	case SMOL2D_OP_BLIT: {
+		const struct sdl_tex *src = (const struct sdl_tex *)op->blit.src;
+
+		if (!src || SDL_MUSTLOCK(src->surface) ||
+		    resolvefrom(&r->from, &op->blit.from,
+				(unsigned int)src->surface->w,
+				(unsigned int)src->surface->h))
+			return -1;
+
+		r->srctex = src;
+		r->src = src->surface->pixels;
+		r->srcstride = (unsigned int)src->surface->pitch;
+		return 0;
+	}
+	default:
+		return -1;
+	}
+}
+
 int smol2d_pipeline_create(void *backend_cntx, const struct smol2d_op *ops,
 			   unsigned int nops, struct smol2d_pipeline **pipeline)
 {
@@ -908,40 +898,9 @@ int smol2d_pipeline_create(void *backend_cntx, const struct smol2d_op *ops,
 		SDL_memcpy(p->ops, ops, nops * sizeof(*ops));
 	p->nops = nops;
 
-	for (i = 0; i < nops; i++) {
-		const struct sdl_tex *dst = (const struct sdl_tex *)ops[i].dst;
-
-		if (!dst || SDL_MUSTLOCK(dst->surface))
+	for (i = 0; i < nops; i++)
+		if (ready_op(&p->ready[i], &ops[i]))
 			goto err;
-
-		p->ready[i].pixels = dst->surface->pixels;
-		p->ready[i].w = (unsigned int)dst->surface->w;
-		p->ready[i].h = (unsigned int)dst->surface->h;
-		p->ready[i].stride = (unsigned int)dst->surface->pitch;
-		p->ready[i].bpp = SDL_BYTESPERPIXEL(dst->surface->format);
-		p->ready[i].surface = dst->surface;
-
-		switch (ops[i].type) {
-		case SMOL2D_OP_FILL:
-			break;
-		case SMOL2D_OP_BLIT: {
-			const struct sdl_tex *src = (const struct sdl_tex *)ops[i].blit.src;
-
-			if (!src || SDL_MUSTLOCK(src->surface) ||
-			    resolvefrom(&p->ready[i].from, &ops[i].blit.from,
-					(unsigned int)src->surface->w,
-					(unsigned int)src->surface->h))
-				goto err;
-
-			p->ready[i].srctex = src;
-			p->ready[i].src = src->surface->pixels;
-			p->ready[i].srcstride = (unsigned int)src->surface->pitch;
-			break;
-		}
-		default:
-			goto err;
-		}
-	}
 
 	*pipeline = p;
 	return 0;
@@ -969,8 +928,11 @@ int smol2d_pipeline_run(void *backend_cntx, struct smol2d_pipeline *pipeline)
 
 	for (i = 0; i < pipeline->nops; i++) {
 		const struct smol2d_op *op = &pipeline->ops[i];
-		const struct pipeline_op *ready = &pipeline->ready[i];
+		struct pipeline_op *ready = &pipeline->ready[i];
 		uint32_t pixel;
+
+		if (ready_op(ready, op))
+			return -1;
 
 		switch (op->type) {
 		case SMOL2D_OP_FILL:
@@ -1062,6 +1024,7 @@ int smol2d_waitkey(void *backend_cntx, unsigned int timeout)
 {
 	struct sdl_backend *be = backend_cntx;
 	SDL_Event event;
+	Uint64 deadline;
 	bool key;
 
 	if (!be)
@@ -1072,10 +1035,16 @@ int smol2d_waitkey(void *backend_cntx, unsigned int timeout)
 	if (key || !timeout)
 		return key;
 
-	while (SDL_WaitEventTimeout(&event, (Sint32)timeout)) {
+	/* by the clock: events that are not keys do not start the wait again */
+	deadline = SDL_GetTicks() + timeout;
+	for (;;) {
+		Uint64 now = SDL_GetTicks();
+
+		if (now >= deadline ||
+		    !SDL_WaitEventTimeout(&event, (Sint32)(deadline - now)))
+			break;
 		if (takeevent(be, &event))
 			return 1;
-
 		if (be->closing)
 			break;
 	}
@@ -1234,6 +1203,10 @@ int smol2d_resize(void *backend_cntx, unsigned int w, unsigned int h)
 	SDL_DestroySurface(be->backbuffer.surface);
 	be->backbuffer.surface = t.surface;
 	be->backbuffer.tex = t.tex;
+	if (be->show) {
+		show_close(be->show);
+		be->show = show_open(be->backbuffer.surface, showpump, be);
+	}
 	SDL_SetWindowSize(be->window, (int)w, (int)h);
 	return 0;
 }
@@ -1285,8 +1258,9 @@ int smol2d_audio_write(void *backend_cntx, const int16_t *lr, size_t frames)
 
 	if (!be || !be->audio)
 		return -1;
+	/* a quarter of a second behind already: drop this, not what is queued */
 	if (SDL_GetAudioStreamQueued(be->audio) > (int)(be->audio_rate * 4 / 4))
-		SDL_ClearAudioStream(be->audio);
+		return 0;
 	SDL_PutAudioStreamData(be->audio, lr, (int)(frames * 4));
 	return 0;
 }
@@ -1305,6 +1279,12 @@ int smol2d_audio_stats(void *backend_cntx, double *fill_ms)
 	if (fill_ms)
 		*fill_ms = SDL_GetAudioStreamQueued(be->audio) / 4 * 1000.0 / be->audio_rate;
 	return 0;
+}
+
+/* A window is never a handed-over ring */
+int smol2d_park(void *backend_cntx)
+{
+	return backend_cntx ? 0 : -1;
 }
 
 void smol2d_close(void *backend_cntx)
