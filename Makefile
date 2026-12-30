@@ -24,6 +24,6 @@ test:
 clean:
 	$(MAKE) -C libsmol2dsdl clean
 	$(MAKE) -C libsmol2ddrm clean
-	rm -f libsmol2dvnc/libsmol2dvnc.a libsmol2dvnc/src/*.o
+	$(MAKE) -C libsmol2dvnc clean
 	$(MAKE) -C demos clean
 	$(MAKE) -C tests clean

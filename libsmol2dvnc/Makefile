@@ -6,7 +6,9 @@ include ../toolchain.mk
 SMOLRFBDIR ?= ../smolrfb
 
 ifeq (,$(wildcard $(SMOLRFBDIR)/smolrfb.h))
+ifneq ($(MAKECMDGOALS),clean)
 $(error no smolrfb at $(SMOLRFBDIR): pass SMOLRFBDIR)
+endif
 endif
 
 CFLAGS += -I../include -I$(SMOLRFBDIR) -O2 -Wall -Wextra
