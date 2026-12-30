@@ -40,22 +40,16 @@
 
 
 /*
- * Scanout buffers. Two when this owns the display and flips between them; up to
- * four when somebody else owns it and hands over a ring, which the daemon makes
- * three of.
+ * Scan-out buffers: this many when the display is ours, up to this many when
+ * another process owns it and hands over a ring.
  */
 #define NBUFFERS	4
 
 /*
- * What has changed since a scan-out buffer was last written. Each buffer keeps
- * its own list: the one about to be written was last brought up to date a
- * whole turn of the ring ago, so it needs everything drawn since then and not
- * just this frame's worth. present() moves only those rectangles, which on a
- * slow bus is most of the frame time, and tells the kernel the same list.
- *
- * The list is capped at what the kernel will take as damage in one go. When it
- * fills up neighbouring rectangles are merged rather than the whole thing
- * being given up on, so it stays bounded without falling back to the screen.
+ * What has changed since a scan-out buffer was last written, per buffer,
+ * since each was last updated a whole turn of the ring ago. present() copies
+ * only these and passes them to DIRTYFB, whose limit caps the list; when it
+ * fills, neighbouring rectangles are merged.
  */
 #define MAXDAMAGE	DRM_MODE_FB_DIRTY_MAX_CLIPS
 
@@ -67,29 +61,20 @@ struct damage {
 };
 
 /*
- * A surface. The backbuffer, a texture and a scan-out buffer are all one of
- * these, so the paths that draw into them are the same paths.
- *
- * One the 2D engine can reach is a dumb buffer: mapped for the CPU, exported
- * and registered with the engine, so either can work on it. A dumb buffer is
- * write-combining memory, which the CPU writes to as fast as anything but
- * reads back slowly, so a surface that the engine cannot reach is kept in
- * plain memory instead and the CPU does whatever is asked of it there.
- *
- * A surface somebody else owns is a dma-buf fd: mapped for the CPU, and
- * registered with the engine by the fd, since there is no GEM handle of ours
- * to export.
+ * A surface: the backbuffer, a texture or a scan-out buffer. One the 2D
+ * engine can reach is a dumb buffer registered with it; a dumb buffer is
+ * write-combining and slow for the CPU to read, so other surfaces are plain
+ * memory. An imported surface is a dma-buf fd, registered with the engine by
+ * the fd.
  */
 struct drm_tex {
 	struct smol2d_tex tex;
 	uint8_t *pixels;
 	unsigned int stride;
 	/*
-	 * What the pixels in *this* buffer are, which is not always what the
-	 * session draws in: an imported surface is whatever its owner made it,
-	 * and a C8 session on a display with no indexed plane scans out in RGB565.
-	 * The engine has to be told the truth about both ends of a blit or it
-	 * writes the right pixels at the wrong size.
+	 * The format of this buffer, which can differ from the session's: an
+	 * imported surface has its owner's format, and a C8 session without an
+	 * indexed plane scans out in RGB565 or XRGB8888. 0 means the session's.
 	 */
 	uint32_t fourcc;
 	int key;
@@ -108,11 +93,9 @@ struct drm_tex {
 struct drm_backend {
 	int card;
 	/*
-	 * Whether the display is ours: DRM master, the mode, the plane and the
-	 * flipping between two scan-out buffers. When it is somebody else's we
-	 * have one of their surfaces and present() is the pass into it, and the
-	 * card - if it opened at all - is only for allocating surfaces the
-	 * engine can reach.
+	 * Whether the display is ours (DRM master, modeset, flipping). If not,
+	 * present() draws into the owner's surfaces and the card, if open, is
+	 * only for allocating surfaces the engine can reach.
 	 */
 	bool owned;
 	uint32_t conn_id;
@@ -127,12 +110,9 @@ struct drm_backend {
 	/* the driver has no dirty handler, so stop telling it */
 	bool nodirty;
 	/*
-	 * Which scan-out buffer the panel is reading, and whether flipping is
-	 * still on. A driver that refuses to flip used to get a modeset a
-	 * frame, which on e17 is a tenth of a second whether or not anything
-	 * was drawn; now the first refusal is the last one asked for, and from
-	 * then on the frame goes into the buffer on the panel and tears, which
-	 * is what every machine did before page flipping existed.
+	 * Which scan-out buffer is on screen, and whether flipping is off (by
+	 * request, or because the driver refused a flip): then every frame is
+	 * drawn into the buffer on screen.
 	 */
 	unsigned int front;
 	bool noflip;
@@ -141,13 +121,10 @@ struct drm_backend {
 	/* a flip has been asked for and its completion event not yet read */
 	bool flipping;
 	/*
-	 * SMOL2D_CS_C8_EMULATED: an indexed session that never asks for an
-	 * indexed scan-out buffer, the palette always applied on the way out.
-	 * SMOL2D_CS_C8_PACKED: the same, but the host at the other end of the
-	 * display expands it (SMOL2D_C8P_MAGIC): `scale` is how much it blows
-	 * the backbuffer up by, `packed_len` how much of the buffer the last
-	 * frame took. Both are a C8 session as far as anything else here is
-	 * concerned.
+	 * emulated: a C8 session that never uses an indexed scan-out buffer.
+	 * packed: the same, but the frame is sent as SMOL2D_C8P_MAGIC indices
+	 * for the host to expand; scale is the host's magnification and
+	 * packed_len the size of the last frame. Both have cs == C8.
 	 */
 	bool emulated;
 	bool packed;
@@ -155,10 +132,8 @@ struct drm_backend {
 	size_t packed_len;
 #ifdef SMOL2D_HAVE_SMOLBUS
 	/*
-	 * When the display's owner hands over a ring rather than one buffer, it
-	 * also says where to tell it a buffer is finished and where it will
-	 * answer with the one now on the panel. Without that a frame has to be
-	 * drawn into whatever the panel is reading, which is what tearing is.
+	 * With a ring, the bus topics for saying a buffer is finished (show)
+	 * and for hearing which one is on the panel (panel).
 	 */
 	struct smolbus bus;
 	uint32_t showtopic;
@@ -170,10 +145,8 @@ struct drm_backend {
 	unsigned int failedshow;
 #endif
 	/*
-	 * 8 when the display scans indexed colour out itself and the palette is
-	 * the CRTC's CLUT, 16 when it cannot and present() has to put the frame
-	 * through lut16 on the way out. The colourspace's own depth for true
-	 * colour.
+	 * Bits a pixel of the scan-out buffers. For C8: 8 when the CRTC's CLUT
+	 * holds the palette, 16 or 32 when present() applies lut16 or lut32.
 	 */
 	uint8_t scanoutbpp;
 	uint16_t lut16[256];
@@ -187,16 +160,14 @@ struct drm_backend {
 	uint64_t period;
 	uint64_t nextframe;
 
-	/* the keyboard, if the machine has one; getkey() says nothing without */
+	/* getkey() reports nothing without a keyboard */
 	struct smolinput_keyboard keyboard;
 	bool haskeyboard;
 
 	/*
-	 * A backbuffer smaller than the display, stretched on the way out.
-	 * scaling says it is; the VEU does the stretch where there is one,
-	 * reading a palette-expanded copy out of its own memory and writing
-	 * straight into the scan-out buffer, which is why their physical
-	 * addresses are kept here.
+	 * scaling: the backbuffer is smaller than the display and stretched by
+	 * present(). The VEU reads a palette-expanded copy from stage and
+	 * writes to the scan-out buffers by physical address.
 	 */
 	bool scaling;
 #ifdef SMOL2D_HAVE_VEU
@@ -283,11 +254,9 @@ static inline void smol2ddrm_veu_teardown(struct drm_backend *be) { (void) be; }
 /* ge.c: the SigmaStar 2D engine */
 #ifdef SMOL2D_HAVE_GE
 /*
- * Ops are gathered up and handed over together: a job takes a list of them
- * against one source and one destination, and the ioctl is the expensive
- * part. A batch is flushed when it is full, when the surfaces change, before
- * anything is drawn on the CPU - so what the CPU draws over lands on top, as
- * it would have - and at the end of the call that gathered it.
+ * GE ops batched into one job (one ioctl) for a single source and
+ * destination. Flushed when full, when the surfaces change, before any CPU
+ * drawing (to keep the order), and at the end of the call.
  */
 struct ge_batch {
 	struct mstar_ge_opdata ops[MSTAR_GE_MAX_JOBS];

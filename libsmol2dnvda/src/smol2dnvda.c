@@ -3,26 +3,12 @@
 /*
  * smol2d on smolnvda: an NVIDIA nv30/nv40 card doing the stretch.
  *
- * The bargain this backend exists for.  A program draws a small indexed
- * frame - 341x256, say - and wants it on a 1920x1080 screen.  The DRM backend
- * does that on the CPU, expanding the palette while it scales, which is two
- * million pixels of work a frame.  Here the CPU expands the palette into a
- * staging buffer the size of the *game* frame, and the card's SIFM engine
- * scales that to the size of the *screen*: 87 thousand pixels of CPU work
- * instead of two million, and the enlargement comes out bilinear filtered
- * because the hardware filters for free.
+ * The CPU expands the palette into a staging buffer at the source frame's
+ * size and the card's SIFM engine (2D, not 3D; see smolnvda's doc/design.md)
+ * scales it, bilinear filtered, to the screen's size.
  *
- * It is the 2D engine, not the 3D one.  Nothing here compiles a shader or
- * touches mesa; see smolnvda's doc/design.md for why SIFM is the right engine
- * for this and what it cost to get right.
- *
- * Scope, stated plainly: this implements the nine entry points a program that
- * draws its own frames needs - init, setsource, getbackbuffer, setpalette,
- * tex_load, present, getkey, getticks, close.  The rest of smol2d's API is
- * the drawing library, and a program using *that* wants the DRM backend,
- * which has all of it.  The unimplemented entry points return -ENOSYS rather
- * than being absent, so a link against this archive fails at the call and not
- * mysteriously at build time.
+ * What is implemented is listed in README.md. The drawing library is stubbed
+ * out (mostly -ENOSYS); use the DRM backend for it.
  */
 /*
  * smoldrm.h uses ioctl, mmap and the PROT_/MAP_ constants without including
@@ -50,8 +36,8 @@
 
 #include "smolnvda_blit.h"
 
-/* How many scan-out buffers. Two, so a frame is never blitted into the
- * buffer the CRTC is reading. */
+/* Two scan-out buffers, so a frame is never blitted into the one the CRTC
+ * is reading. */
 #define NSCAN 2
 
 struct nvda_tex {
@@ -113,19 +99,9 @@ static uint64_t now_ms(void)
 /* ------------------------------------------------------------------ */
 
 /*
- * Pick the card.
- *
- * SMOL2D_DRM_CARD, then card1, then card0.  card1 before card0 on purpose,
- * and it is not an arbitrary preference: on the machine this was written for
- * there are two NVIDIA cards, the monitor is on the second one, and the first
- * has a DVI dummy plug in it.  A dummy plug presents EDID, so "the first card
- * with a connected output" picks the one nobody can see - which is exactly
- * what happened, and the game looked like it was failing to display when it
- * was displaying perfectly into a plug.
- *
- * So: the first card this backend can actually use, trying the ones more
- * likely to be an add-in card first, and nothing here is a substitute for
- * naming it outright when it matters.
+ * Pick the card: SMOL2D_DRM_CARD, else the first of card1, card0, card2,
+ * card3 that smolnvda can drive.  card1 goes first because a dummy plug on
+ * the first card presents EDID and so looks like a connected output.
  */
 static int opencard(struct nvda_backend *be)
 {
@@ -149,10 +125,8 @@ static int opencard(struct nvda_backend *be)
 		be->card = smoldrm_open(tries[i]);
 		if (be->card < 0)
 			continue;
-		/* Usable means smolnvda recognises it, not merely that it
-		 * opened: the other card here may be an nv30 we can drive or
-		 * something we cannot, and finding out now is cheaper than
-		 * failing after the modeset. */
+		/* usable means smolnvda recognises it, not merely that it
+		 * opened, so a card it cannot drive fails before the modeset */
 		if (smolnvda_open_fd(&nv, be->card) == 0) {
 			smolnvda_close(&nv);
 			printf("smol2dnvda: using %s\n", tries[i]);
@@ -167,12 +141,8 @@ static int opencard(struct nvda_backend *be)
 }
 
 /*
- * The output and its mode.
- *
- * SMOL2D_DRM_MODE=WxH picks something other than the connector's preferred
- * mode, which is how a program asks for a smaller screen - and at a 3x
- * stretch the difference between 1024x768 and 1920x1080 is most of the
- * frame's cost.
+ * The output and its mode: the connector's preferred mode, or
+ * SMOL2D_DRM_MODE=WxH.
  */
 static int findoutput(struct nvda_backend *be)
 {
@@ -242,13 +212,8 @@ int smol2d_init(void **backend_cntx, enum smol2d_colourspace cs)
 	if (!backend_cntx)
 		return -EINVAL;
 
-	/*
-	 * C8 only, and that is the point rather than a limitation: the whole
-	 * reason to be here is a program with an indexed frame and a card
-	 * that can expand and stretch it.  A true colour program has nothing
-	 * to gain from the palette step and should use the DRM backend.
-	 */
-	/* the card expands the palette whatever the program called it */
+	/* C8 only: a true colour program should use the DRM backend */
+	/* every indexed colourspace is plain C8 here */
 	if (smol2d_cs_indexed(cs))
 		cs = SMOL2D_CS_C8;
 	if (cs != SMOL2D_CS_C8) {
@@ -332,18 +297,13 @@ int smol2d_init(void **backend_cntx, enum smol2d_colourspace cs)
 	if (be->haskeyboard)
 		printf("smol2dnvda: reading keys from %s\n", be->keyboard.name);
 
-	/*
-	 * Until setsource() says otherwise the frame is the screen's size, so
-	 * a program that asks how big the display is gets the right answer
-	 * before it has decided what to draw.
-	 */
+	/* the frame is the screen's size until setsource() says otherwise */
 	be->back.tex.w = be->mode.hdisplay;
 	be->back.tex.h = be->mode.vdisplay;
 
 	/*
-	 * SMOL2D_NVDA_SHOT=path dumps one frame; with SMOL2D_NVDA_SHOT_EVERY=n
-	 * it dumps every n frames as path.NNNN.ppm, which is how to see
-	 * whether the thing is moving rather than merely on.
+	 * SMOL2D_NVDA_SHOT=path dumps frame SMOL2D_NVDA_SHOT_AT (60); with
+	 * SMOL2D_NVDA_SHOT_EVERY=n it dumps every n frames as path.NNNN.ppm.
 	 */
 	be->shot = getenv("SMOL2D_NVDA_SHOT");
 	be->shot_at = 60;
@@ -371,8 +331,7 @@ int smol2d_init_surfaces(void **backend_cntx, enum smol2d_colourspace cs,
 			 const struct smol2d_surface *surfaces,
 			 unsigned int nsurfaces)
 {
-	/* Somebody else's buffers, by dma-buf. Not wired up here: this
-	 * backend owns the display or it does nothing. */
+	/* this backend owns the display; dma-buf surfaces are not supported */
 	return -ENOSYS;
 }
 
@@ -392,18 +351,12 @@ static void flip_wait(struct nvda_backend *be)
 }
 
 /*
- * The frame the program draws into, and the staging buffer behind it.
+ * The frame the program draws into (ordinary memory, CPU only) and the 32bpp
+ * staging buffer behind it (a GEM object, since the card reads it).
  *
- * Two allocations: the indexed frame, which is ordinary memory because only
- * the CPU ever touches it, and the 32bpp staging buffer, which the card reads
- * and so has to be a GEM object.
- *
- * GART for the staging buffer when the kernel allows it.  The CPU writes this
- * buffer every frame and the card reads it once; system memory is much better
- * at the former and the card can reach it either way.  With
- * nouveau.pci_only_dma=1 - the configuration this project cares about, where
- * everything must live in the card's own 124 MiB - GART is refused and VRAM
- * is what is left, which still works and is what the domain check is for.
+ * The staging buffer is in GART when the kernel allows it, since the CPU
+ * writes it every frame and the card reads it once; with
+ * nouveau.pci_only_dma=1 GART is refused and it goes in VRAM.
  */
 int smol2d_setsource(void *backend_cntx, unsigned int w, unsigned int h)
 {
@@ -475,12 +428,9 @@ struct smol2d_tex *smol2d_getbackbuffer(void *backend_cntx)
 }
 
 /*
- * The palette, as the 32bpp pixels the staging buffer holds.
- *
- * Host byte order, which on this machine means big endian, and that is
- * correct rather than lucky: smolnvda measured the 3D engine writing
- * A8R8G8B8 as a native dword, and the scan-out format is chosen to match the
- * host too.  So one native uint32_t per entry and no swapping anywhere.
+ * The palette, as the 32bpp pixels the staging buffer holds: one native
+ * uint32_t per entry, since the engine reads A8R8G8B8 as a host-order dword
+ * and the scan-out format matches the host.
  */
 int smol2d_setpalette(void *backend_cntx, const struct smol2d_palette *palette)
 {
@@ -537,14 +487,8 @@ int smol2d_tex_load(void *backend_cntx, struct smol2d_tex *tex,
 }
 
 /*
- * Write the scan-out buffer out as a PPM.
- *
- * The *scan-out* buffer, on purpose, which is the difference between this and
- * the game's own --shot: that dumps the indexed frame the game drew, through
- * the palette, on the CPU - a picture of what the program intended.  This
- * reads back the pixels the card actually wrote and the CRTC is actually
- * displaying, so it shows the stretch, the filtering, and anything the engine
- * got wrong.
+ * Write the scan-out buffer out as a PPM: the pixels the card wrote, so it
+ * shows the stretch and the filtering.
  */
 static void write_shot(struct nvda_backend *be, unsigned int which,
 		       const char *path)
@@ -587,18 +531,11 @@ static void write_shot(struct nvda_backend *be, unsigned int which,
 }
 
 /*
- * Is the card's output the stretch we asked for?
+ * SMOL2D_NVDA_CHECK=1: read the scan-out buffer back and compare every pixel
+ * against its source pixel.
  *
- * SMOL2D_NVDA_CHECK=1 turns this on, and it is the only thing here that can
- * tell a working blit from a plausible-looking one.  A game that runs at a
- * higher frame rate and shows *something* proves the engine is fast, not that
- * it is right; this reads the scan-out buffer back and compares every pixel
- * against where it should have come from.
- *
- * The reference mirrors the hardware's own arithmetic rather than a tidier
- * equivalent: du/dx is (sw << 20) / dw, and the source column is
- * (x * du) >> 20.  Writing it as x * sw / dw would be a different rounding
- * and would report mismatches that are the test's fault.  Point sampling is
+ * The reference uses the hardware's arithmetic, du = (sw << 20) / dw and
+ * column (x * du) >> 20; x * sw / dw rounds differently.  Point sampling is
  * forced while checking, because bilinear has no exact expected answer.
  */
 static void verify_frame(struct nvda_backend *be, unsigned int which)
@@ -640,17 +577,14 @@ static void verify_frame(struct nvda_backend *be, unsigned int which)
 }
 
 /*
- * Put the frame on the screen.
+ * Put the frame on the screen:
  *
- * Three steps, and which processor does each is the whole design:
- *
- *   1. the CPU expands the palette into the staging buffer, at the game's
- *      size - the only per-pixel work it does
+ *   1. the CPU expands the palette into the staging buffer, at the source size
  *   2. the card scales that onto the back scan-out buffer, filtered
  *   3. KMS flips to it
  *
- * The first modeset has to be a SETCRTC; after that a page flip is enough and
- * is also what waits for vblank, so there is no tearing and no busy loop.
+ * The first modeset has to be a SETCRTC; after that a page flip, which waits
+ * for vblank.
  */
 int smol2d_present(void *backend_cntx)
 {
@@ -778,8 +712,7 @@ int smol2d_waitkey(void *backend_cntx, unsigned int timeout)
 
 /*
  * Events: the keyboard's keys with their codes, and what each says (with
- * Shift if it is held). No pointer here yet, no resizing a mode that is
- * the display's, and no sound until smolalsa is in.
+ * Shift if it is held). No pointer, resize or sound.
  */
 int smol2d_getevent(void *backend_cntx, struct smol2d_event *event)
 {
@@ -915,11 +848,8 @@ void smol2d_close(void *backend_cntx)
 /* ------------------------------------------------------------------ */
 
 /*
- * A program that wants smol2d to draw for it - sprites, fills, pipelines -
- * wants the DRM backend, which does all of it in software and through libge.
- * This one is for a program that renders its own frames and needs them
- * stretched onto a screen, so these exist to make the link succeed and to say
- * so at the call rather than at build time.
+ * Not implemented here (the DRM backend has them): these exist so a program
+ * links, and most fail at the call.
  */
 int smol2d_setclip(void *c, const struct smol2d_rect *r) { return -ENOSYS; }
 int smol2d_setmask(void *c, const struct smol2d_mask *m) { return -ENOSYS; }

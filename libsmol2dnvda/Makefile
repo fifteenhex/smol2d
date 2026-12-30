@@ -4,18 +4,16 @@ include ../toolchain.mk
 #
 #   make SMOLNVDA=/path/to/smolnvda
 #
-# smoldrm, smolinput and smolnvda are headers with warnings of their own, so
-# -isystem keeps them quiet and a warning in this backend stays one worth
-# reading.
+# -isystem: the smoldrm, smolinput and smolnvda headers have warnings of
+# their own.
 
 SMOLNVDA ?= $(wildcard ../../smolnvda)
 
 CFLAGS += -I../include -isystem ../smoldrm -isystem ../smolinput \
 	  -isystem $(SMOLNVDA) -O2 -Wall -Wextra -Wno-unused-parameter
 
-# -Wno-unused-parameter: the tail of this file is the part of smol2d's API
-# this backend does not implement, and a stub that returns -ENOSYS uses none
-# of its arguments.
+# -Wno-unused-parameter: the stubs for the part of smol2d's API this backend
+# does not implement use none of their arguments.
 
 OBJS = src/smol2dnvda.o
 ARCHIVES = libsmol2dnvda.a

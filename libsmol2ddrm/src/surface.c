@@ -58,14 +58,9 @@ static int surface_import(struct drm_backend *be, struct drm_tex *t,
 }
 
 /*
- * Bracket a CPU write into somebody else's surface. An imported dma-buf is
- * mapped cached, and the display reads DRAM: without this the pixels sit in
- * the cache, the program reads them back and sees them, and the panel keeps
- * showing what was there before. The engine never has this problem - it is
- * a device writing DRAM - which is exactly why it goes unnoticed until the
- * engine is not there. A dumb buffer of our own is write-combining and needs
- * nothing. The ioctl is a cache hint and not permission: an exporter without
- * it is carried on from.
+ * Bracket a CPU write into an imported dma-buf, which is mapped cached while
+ * the display reads DRAM. Our own dumb buffers are write-combining and need
+ * nothing. A failing ioctl is ignored.
  */
 void smol2ddrm_surface_sync(const struct drm_tex *t, uint64_t flags)
 {
@@ -93,11 +88,8 @@ int smol2d_init_surfaces(void **backend_cntx, enum smol2d_colourspace cs,
 		return -1;
 
 	/*
-	 * The card is for allocating the backbuffer and textures as dumb
-	 * buffers the engine can reach, which takes no mastering - only
-	 * modesetting does, and that is the owner's. Without the card the
-	 * surfaces are plain memory and the engine, which cannot reach plain
-	 * memory, stays out of it: the usual software fallback.
+	 * The card is only for allocating dumb buffers the engine can reach,
+	 * which needs no DRM master. Without it everything is in software.
 	 */
 	card = smol2ddrm_findcard(cardpath, sizeof(cardpath));
 	be->card = open(card ? card : "/dev/dri/card0", O_RDWR | O_CLOEXEC);
@@ -113,13 +105,8 @@ int smol2d_init_surfaces(void **backend_cntx, enum smol2d_colourspace cs,
 		smol2ddrm_ring_open(be);
 
 		/*
-		 * And if there is no way to say which buffer is finished, use
-		 * one of them and nothing else. Drawing round a ring nobody
-		 * flips puts two frames in three into memory that is not being
-		 * scanned out, which looks like the program has hung; before
-		 * the ring existed the same program drew into the one buffer it
-		 * was given and worked. A consumer built without the bus, or an
-		 * owner that handed over a ring and no topic, gets that back.
+		 * With no way to say which buffer is finished nothing flips,
+		 * so draw into the first buffer only.
 		 */
 		if (!smol2ddrm_ring_live(be)) {
 			printf("smol2d: no way to say a frame is finished, so using one buffer of %u\n",
@@ -129,7 +116,7 @@ int smol2d_init_surfaces(void **backend_cntx, enum smol2d_colourspace cs,
 		}
 	}
 
-	/* the frame is the surface's size; mode is only ever read for that */
+	/* the frame is the surface's size; mode is only read for that */
 	be->mode.hdisplay = (uint16_t)surfaces[0].width;
 	be->mode.vdisplay = (uint16_t)surfaces[0].height;
 
@@ -191,17 +178,13 @@ int smol2ddrm_surface_init_env(void **backend_cntx, enum smol2d_colourspace cs)
 	unsigned int n = 0;
 	char *end;
 
-	/* one without the other is a mistake worth hearing about */
+	/* an fd and a geometry are both required */
 	if ((!fd && !fds) || !spec || parsesurface(spec, &surfaces[0])) {
 		printf("smol2d: SMOL2D_SURFACE_FD=<fd> and SMOL2D_SURFACE=<w>x<h>:<fourcc>:<stride> go together\n");
 		return -1;
 	}
 
-	/*
-	 * A list of fds is a ring of buffers that all look the same, so the one
-	 * geometry describes all of them; a single fd is the old handover, which
-	 * still works and still tears.
-	 */
+	/* every buffer of a ring has the same geometry */
 	if (fds) {
 		const char *at = fds;
 
@@ -243,12 +226,7 @@ int smol2ddrm_ring_live(struct drm_backend *be)
 	return be->onbus && be->showtopic;
 }
 
-/*
- * The display's owner answering with the buffer it has just put on the panel.
- * That is the only way to know a buffer is off the screen and safe to draw into
- * again; the alternative is guessing at the latency of a flip, and a guess that
- * is one frame out puts half of an old frame on the screen.
- */
+/* The owner reports the buffer it has just put on the panel */
 static void ring_panel(struct smolbus *bus, const struct smolbus_message *msg,
 		       void *priv)
 {
@@ -269,14 +247,8 @@ static void ring_panel(struct smolbus *bus, const struct smolbus_message *msg,
 }
 
 /*
- * Join the bus and take the two topics the owner named. Both have to already
- * exist - the owner creates them before it starts anything, because their
- * geometry is its business and because a late subscriber would mean the first
- * frame is dropped.
- *
- * Failing here is not fatal. Without the handshake there is still a ring, and
- * drawing round it is still better than drawing into one buffer; what is lost
- * is the guarantee that the buffer being drawn into is not the one on the
+ * Join the bus and look up the two topics the owner named; the owner creates
+ * them. Without SMOL2D_SURFACE_PANEL the ring is used without waiting for the
  * panel.
  */
 void smol2ddrm_ring_open(struct drm_backend *be)
@@ -312,12 +284,8 @@ void smol2ddrm_ring_open(struct drm_backend *be)
 }
 
 /*
- * Do not draw into what the panel is reading. With three buffers and an owner
- * that keeps up this never waits: by the time the ring comes back round to a
- * buffer, two flips have happened since it was shown. It waits when the owner
- * has fallen behind, which is the case this exists for - without it the ring
- * laps the panel and the tearing comes back under load, where it is least
- * welcome and hardest to explain.
+ * Wait (up to 50 ms) while the next buffer is the one on the panel, which
+ * happens only when the owner falls behind.
  */
 void smol2ddrm_ring_wait(struct drm_backend *be, unsigned int next)
 {
@@ -337,7 +305,7 @@ void smol2ddrm_ring_wait(struct drm_backend *be, unsigned int next)
 	}
 }
 
-/* And say which one is finished, so the owner flips to it. */
+/* Say which buffer is finished, so the owner flips to it */
 void smol2ddrm_ring_show(struct drm_backend *be, unsigned int index)
 {
 	uint32_t i = index;
@@ -362,18 +330,9 @@ void smol2ddrm_ring_close(struct drm_backend *be)
 #endif
 
 /*
- * Put the panel back on the first buffer of the ring and leave it there.
- *
- * For handing the screen to a program that does not know about the ring. Such a
- * program is given the first buffer and only the first buffer - that is what
- * SMOL2D_SURFACE_FD has always been - and draws into it without telling anybody,
- * so if the panel is left on one of the others its frames are written somewhere
- * nothing is scanning out and the screen keeps whatever was on it. Flipping back
- * here costs one frame and means every program built before the ring existed
- * carries on working exactly as it did.
- *
- * The current frame goes into that buffer on the way past, so the panel is not
- * showing something stale in the gap before the program's first frame.
+ * Present the current frame into the first buffer of the ring and leave the
+ * panel there, before handing the screen to a program that only knows that
+ * buffer (SMOL2D_SURFACE_FD).
  */
 int smol2d_park(void *backend_cntx)
 {

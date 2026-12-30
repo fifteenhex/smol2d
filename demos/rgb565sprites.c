@@ -1,16 +1,13 @@
 /*
- * True colour through every door at once: a backbuffer cleared to a colour,
- * a bar swept across it by a pipeline of fills, a scatter of small fills, and
- * a shower of colour keyed sprites bouncing over the lot. On a device with
- * the GE the big fills, the sprites and the present go through the engine and
- * the small fills stay on the CPU, so a frame exercises both paths and the
- * order between them.
+ * True colour: a backbuffer cleared to a colour, a bar swept across it by a
+ * pipeline of fills, a scatter of small fills, and colour keyed sprites
+ * bouncing over the lot. On a device with the GE the big fills, the sprites
+ * and the present go through the engine and the small fills stay on the CPU,
+ * so a frame exercises both paths and the order between them.
  *
  * In a colourspace with alpha it is an overlay instead: the backbuffer is
- * cleared to nothing, so whatever the display composes it over shows through,
- * the bar is half there, and the balls are solid. On a plane of its own above
- * a game that is a menu fading in; on a plane with nothing under it the clear
- * is black.
+ * cleared to nothing so what is below shows through, the bar is half there,
+ * and the balls are solid. With nothing below, the clear is black.
  *
  *	rgb565sprites [argb8888|argb4444|argb1555]
  */

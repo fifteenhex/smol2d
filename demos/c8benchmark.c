@@ -1,17 +1,14 @@
 /*
  * Where a frame goes.
  *
- * Each thing a frame is made of, timed on its own, against two baselines the
- * machine cannot beat: a memset and a memcpy of a screen's worth of ordinary
- * memory. Drawing that is much slower than the memset is slow because of us;
- * drawing that is near it is going as fast as the machine goes.
+ * Each thing a frame is made of, timed on its own, against two baselines: a
+ * memset and a memcpy of a screen's worth of ordinary memory.
  *
- * The last few are about getting the frame onto the screen rather than
- * drawing it, and they are what differs between backends. On drm a present
- * moves the changed parts into the scanout buffer, waits for the vblank and
- * flips, and only the first of those is work: the difference between
- * presenting after nothing and presenting after a clear is that move, which
- * is printed at the end next to the memcpy it should be compared against.
+ * The last few time getting the frame onto the screen, which differs between
+ * backends. On drm a present moves the changed parts into the scanout buffer,
+ * waits for the vblank and flips; the difference between presenting after
+ * nothing and presenting after a clear is the move, printed at the end next
+ * to the memcpy.
  */
 
 #ifndef NOLIBC

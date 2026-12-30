@@ -45,11 +45,8 @@ void show_present(struct show *show);
 bool show_key(struct show *show, const SDL_Event *event);
 
 /*
- * Stepping through a frame takes far longer than a frame, so a clock off the
- * wall would make the app skip whole seconds between the frames being watched
- * and every one of them would redraw half the screen. This hands out one frame
- * period per frame presented instead, which is what the app would have seen
- * running at speed.
+ * Stepping through a frame is far slower than real time, so this advances one
+ * frame period per frame presented instead of following the wall clock.
  */
 uint64_t show_ticks(const struct show *show, uint64_t period);
 

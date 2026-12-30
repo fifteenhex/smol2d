@@ -184,10 +184,7 @@ err_quit:
 	return fail();
 }
 
-/*
- * A surface somebody else is scanning out is a thing a display has; the
- * window is SDL's and there is nothing to hand over.
- */
+/* A window has no externally scanned-out surfaces to draw into */
 int smol2d_init_surfaces(void **backend_cntx, enum smol2d_colourspace cs,
 			 const struct smol2d_surface *surfaces,
 			 unsigned int nsurfaces)
@@ -227,7 +224,7 @@ int smol2d_setpalette(void *backend_cntx, const struct smol2d_palette *palette)
 	return 0;
 }
 
-/* The window is its own size; SDL would scale, but nothing asks it to yet */
+/* The window is its own size; no source scaling */
 int smol2d_setsource(void *backend_cntx, unsigned int w, unsigned int h)
 {
 	(void)backend_cntx;
@@ -237,9 +234,8 @@ int smol2d_setsource(void *backend_cntx, unsigned int w, unsigned int h)
 }
 
 /*
- * The window is the right way up, and an app developed against this backend
- * wants to see what it drew rather than a compensation for a panel that is not
- * here. Asking for the turn is not an error, it just does not happen.
+ * The window is always upright: 180 is accepted and not applied, so the app
+ * sees what it drew; 90 and 270 are refused.
  */
 int smol2d_setrotation(void *backend_cntx, unsigned int degrees)
 {
@@ -653,11 +649,7 @@ static uint32_t sdlkeysym(SDL_Keycode k)
 	return 0;
 }
 
-/*
- * Events arrive when SDL feels like handing them over, which is not when the
- * app asks, so they wait here until it does. The oldest goes first, and if the
- * app is not keeping up the oldest is what gets dropped.
- */
+/* Queued until the app asks; when the queue is full the oldest is dropped */
 static void remember(struct sdl_backend *be, const SDL_Event *event)
 {
 	unsigned int next = (be->head + 1) % SDL_arraysize(be->keys);
@@ -805,14 +797,9 @@ static bool drainevents(struct sdl_backend *be)
 }
 
 /*
- * A made ready pipeline. The op list is copied in and what the backend can
- * settle in advance is settled here: where each target's pixels are, how big
- * it is and how long a row is. Running it does none of that again, so a frame
- * costs the dynamic fields the caller wrote and the paint itself.
- *
- * Holding on to the pixel pointer means the target has to keep it, which is
- * true of the plain surfaces this backend makes but not of ones SDL wants
- * locked, so those are turned away when the pipeline is made ready.
+ * An op resolved to raw pixels: the target's pointer, size and row length,
+ * and a blit's source. The pixels are written directly, so surfaces SDL
+ * wants locked are refused.
  */
 struct pipeline_op {
 	uint8_t *pixels;

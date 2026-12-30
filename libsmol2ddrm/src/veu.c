@@ -1,14 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 /*
- * The VEU, driven through UIO.
- *
- * Register names and the shape of a job come from the kernel's sh_veu driver,
- * which was removed in 2024; the hardware did not go anywhere.  Starting a job
- * and waiting for it are separate calls here, so a caller can do something
- * else in between.
- *
- * Nothing here is SH-Mobile specific beyond the register offsets - the same
- * code runs the VEU in any of the parts that have one.
+ * The VEU, driven through UIO. Register names and the job sequence follow
+ * the kernel's former sh_veu driver.
  */
 
 #ifndef NOLIBC
@@ -44,11 +37,9 @@
 #define VEU_BSRR	0xb4	/* reset */
 
 /*
- * The pair that make it a straight scale: no colour conversion (the engine is
- * YCbCr inside and every other setting sends the picture through a matrix and
- * back), and no swapping, which is what RGB565 in memory already is.  Found by
- * asking the hardware: at 1:1 these are the settings that give back exactly
- * the pixels that went in.
+ * A straight RGB565 scale: no colour conversion (any other TRCR setting goes
+ * through the YCbCr matrix and back) and no byte swapping. At 1:1 these
+ * return the input pixels exactly.
  */
 #define VEU_TRCR_COPY	0
 #define VEU_SWPR_COPY	0
@@ -141,10 +132,8 @@ static int uio_find(const char *name, unsigned int *index)
 			continue;
 
 		/*
-		 * Never block on the interrupt: a missed one would wedge the
-		 * frame loop for good, and the engine's own busy bit is always
-		 * there to ask. poll() does the waiting, reads only drain what
-		 * has arrived.
+		 * Non-blocking: a missed interrupt must not hang. poll() does
+		 * the waiting and the busy bit is the authority.
 		 */
 		snprintf(path, sizeof(path), "/dev/uio%u", i);
 		*index = i;
@@ -248,9 +237,9 @@ void *veu_staging(struct veu *v, size_t bytes, uint32_t *phys)
 }
 
 /*
- * The ratio is 12.12 fixed point, worked out the way the kernel driver did:
- * from the span between the first and last pixel rather than the count, and
- * rounded away from the edge so the last output pixel still has a source.
+ * The ratio is 12.12 fixed point, computed as sh_veu did: from the span
+ * between the first and last pixel, rounded so that the last output pixel
+ * still has a source.
  */
 static void veu_ratio(unsigned int in, unsigned int out, uint32_t *mant,
 		      uint32_t *frac)
@@ -330,8 +319,7 @@ int veu_wait(struct veu *v)
 		return 0;
 
 	/*
-	 * Wait on the interrupt so the CPU is free while the engine works,
-	 * but believe the hardware over the interrupt: poll() can time out,
+	 * Wait on the interrupt, then trust the busy bit: poll() can time out,
 	 * and an event that arrived before the wait has already been counted.
 	 */
 	pfd.fd = v->fd;
@@ -360,9 +348,8 @@ int veu_wait(struct veu *v)
 }
 
 /*
- * The kernel prints a GEM object's address in debugfs, which is the only way
- * from here to a physical address: pagemap does not report these mappings,
- * since dma_mmap_wc() makes them VM_PFNMAP.
+ * debugfs is the only source of the physical address: pagemap does not
+ * report these mappings, which dma_mmap_wc() makes VM_PFNMAP.
  */
 uint32_t veu_fb_phys(unsigned int card, uint32_t fbid)
 {

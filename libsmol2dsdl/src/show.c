@@ -347,11 +347,10 @@ static void damaged(struct show *s, const SDL_Rect *r)
 }
 
 /*
- * What an op changed, rather than what it went over: a fill through a mask
- * covers everything inside the clip and moves a handful of pixels, and a blit
- * with a colour key leaves whatever it saw through. Comparing against the copy
- * show keeps is the only way to tell the two apart, so the trace gets the
- * difference and the counters get both numbers.
+ * What an op changed, rather than what it went over: a masked fill or a
+ * colour-keyed blit covers far more than it changes. Comparing against the
+ * kept copy tells the two apart; the trace gets the difference and the
+ * counters get both numbers.
  */
 static void traced(struct show *s, const SDL_Rect *r)
 {
@@ -411,11 +410,7 @@ static void status(struct show *s)
 	SDL_SetRenderDrawColor(s->renderer, 0xff, 0xff, 0xff, 0xff);
 	SDL_SetRenderScale(s->renderer, s->textscale, s->textscale);
 
-	/*
-	 * Both are counted per call, so a pixel painted twice counts twice: it
-	 * is work done, not a share of the screen. The screen is there to
-	 * compare against rather than as something to take a percentage of.
-	 */
+	/* both are counted per call, so a pixel painted twice counts twice */
 	SDL_snprintf(text, sizeof(text), "frame %lu  calls %u  over %lu px  changed %lu  screen %lu",
 		     s->frames, s->calls, s->covered, s->changed, full);
 	line(s, 0, text);
@@ -443,8 +438,7 @@ static void status(struct show *s)
 
 /*
  * What each op went over, which is the work it cost whether or not the pixels
- * came out any different. A fill through a mask is the whole clip, so this is
- * usually the biggest thing on screen and the point of showing it.
+ * came out different. A fill through a mask covers the whole clip.
  */
 static void drawops(struct show *s)
 {
@@ -508,9 +502,8 @@ static void render(struct show *s)
 		drawdamage(s);
 
 	/*
-	 * Where the last call went, so the sweep is visible while stepping. A
-	 * column of a couple of pixels is a marker you would never spot, so the
-	 * box is drawn around the paint rather than on it.
+	 * Where the last call went, boxed around the paint rather than on it
+	 * so a narrow one is still visible while stepping.
 	 */
 	if (s->haslast && s->step) {
 		const SDL_FRect at = { (float)s->last.x - MARKER, (float)s->last.y - MARKER,
