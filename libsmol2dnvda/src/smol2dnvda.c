@@ -759,7 +759,21 @@ int smol2d_getkey(void *backend_cntx, enum smol2d_key *key, int *down)
 
 int smol2d_waitkey(void *backend_cntx, unsigned int timeout)
 {
-	return 0;
+	struct nvda_backend *be = backend_cntx;
+	struct smolinput_key got = { 0 };
+	int ret;
+
+	if (!be)
+		return -1;
+	if (!be->haskeyboard)
+		return 0;
+
+	ret = smolinput_waitkey(&be->keyboard, &got, (int)timeout);
+	if (ret <= 0)
+		return ret;
+
+	/* only a press counts, as on the drm backend */
+	return got.state == SMOLINPUT_PRESSED;
 }
 
 /*

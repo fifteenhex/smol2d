@@ -8,7 +8,7 @@ include ../toolchain.mk
 # -isystem keeps them quiet and a warning in this backend stays one worth
 # reading.
 
-SMOLNVDA ?= $(firstword $(wildcard ../../smolnvda /home/clanker/smolnvda))
+SMOLNVDA ?= $(wildcard ../../smolnvda)
 
 CFLAGS += -I../include -isystem ../smoldrm -isystem ../smolinput \
 	  -isystem $(SMOLNVDA) -O2 -Wall -Wextra -Wno-unused-parameter
