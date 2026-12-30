@@ -884,6 +884,46 @@ struct smol2d_pipeline {
 	unsigned int nops;
 };
 
+/*
+ * Where an op's surfaces are now. Worked out again on every run: a resize
+ * replaces the backbuffer's surface.
+ */
+static int ready_op(struct pipeline_op *r, const struct smol2d_op *op)
+{
+	const struct sdl_tex *dst = (const struct sdl_tex *)op->dst;
+
+	if (!dst || SDL_MUSTLOCK(dst->surface))
+		return -1;
+
+	r->pixels = dst->surface->pixels;
+	r->w = (unsigned int)dst->surface->w;
+	r->h = (unsigned int)dst->surface->h;
+	r->stride = (unsigned int)dst->surface->pitch;
+	r->bpp = SDL_BYTESPERPIXEL(dst->surface->format);
+	r->surface = dst->surface;
+
+	switch (op->type) {
+	case SMOL2D_OP_FILL:
+		return 0;
+	case SMOL2D_OP_BLIT: {
+		const struct sdl_tex *src = (const struct sdl_tex *)op->blit.src;
+
+		if (!src || SDL_MUSTLOCK(src->surface) ||
+		    resolvefrom(&r->from, &op->blit.from,
+				(unsigned int)src->surface->w,
+				(unsigned int)src->surface->h))
+			return -1;
+
+		r->srctex = src;
+		r->src = src->surface->pixels;
+		r->srcstride = (unsigned int)src->surface->pitch;
+		return 0;
+	}
+	default:
+		return -1;
+	}
+}
+
 int smol2d_pipeline_create(void *backend_cntx, const struct smol2d_op *ops,
 			   unsigned int nops, struct smol2d_pipeline **pipeline)
 {
@@ -908,40 +948,9 @@ int smol2d_pipeline_create(void *backend_cntx, const struct smol2d_op *ops,
 		SDL_memcpy(p->ops, ops, nops * sizeof(*ops));
 	p->nops = nops;
 
-	for (i = 0; i < nops; i++) {
-		const struct sdl_tex *dst = (const struct sdl_tex *)ops[i].dst;
-
-		if (!dst || SDL_MUSTLOCK(dst->surface))
+	for (i = 0; i < nops; i++)
+		if (ready_op(&p->ready[i], &ops[i]))
 			goto err;
-
-		p->ready[i].pixels = dst->surface->pixels;
-		p->ready[i].w = (unsigned int)dst->surface->w;
-		p->ready[i].h = (unsigned int)dst->surface->h;
-		p->ready[i].stride = (unsigned int)dst->surface->pitch;
-		p->ready[i].bpp = SDL_BYTESPERPIXEL(dst->surface->format);
-		p->ready[i].surface = dst->surface;
-
-		switch (ops[i].type) {
-		case SMOL2D_OP_FILL:
-			break;
-		case SMOL2D_OP_BLIT: {
-			const struct sdl_tex *src = (const struct sdl_tex *)ops[i].blit.src;
-
-			if (!src || SDL_MUSTLOCK(src->surface) ||
-			    resolvefrom(&p->ready[i].from, &ops[i].blit.from,
-					(unsigned int)src->surface->w,
-					(unsigned int)src->surface->h))
-				goto err;
-
-			p->ready[i].srctex = src;
-			p->ready[i].src = src->surface->pixels;
-			p->ready[i].srcstride = (unsigned int)src->surface->pitch;
-			break;
-		}
-		default:
-			goto err;
-		}
-	}
 
 	*pipeline = p;
 	return 0;
@@ -969,8 +978,11 @@ int smol2d_pipeline_run(void *backend_cntx, struct smol2d_pipeline *pipeline)
 
 	for (i = 0; i < pipeline->nops; i++) {
 		const struct smol2d_op *op = &pipeline->ops[i];
-		const struct pipeline_op *ready = &pipeline->ready[i];
+		struct pipeline_op *ready = &pipeline->ready[i];
 		uint32_t pixel;
+
+		if (ready_op(ready, op))
+			return -1;
 
 		switch (op->type) {
 		case SMOL2D_OP_FILL:
@@ -1234,6 +1246,10 @@ int smol2d_resize(void *backend_cntx, unsigned int w, unsigned int h)
 	SDL_DestroySurface(be->backbuffer.surface);
 	be->backbuffer.surface = t.surface;
 	be->backbuffer.tex = t.tex;
+	if (be->show) {
+		show_close(be->show);
+		be->show = show_open(be->backbuffer.surface, showpump, be);
+	}
 	SDL_SetWindowSize(be->window, (int)w, (int)h);
 	return 0;
 }
