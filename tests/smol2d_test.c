@@ -8,6 +8,7 @@
 #include <string.h>
 
 #include <smol2d.h>
+#include <smol2d_keys.h>
 
 static unsigned int failures;
 
@@ -440,6 +441,36 @@ static void test_over(void)
 	check(frame[4] == 0x00ff00 && frame[6] == 0x000000 && frame[3] == 0x000000);
 }
 
+/* Every named key, from its Linux code and from its keysym, as a viewer sends it */
+static void test_keys(void)
+{
+	static const struct {
+		uint32_t keysym;
+		enum smol2d_key key;
+	} keys[] = {
+		{ ' ', SMOL2D_KEY_SPACE }, { 0xff52, SMOL2D_KEY_UP },
+		{ 0xff54, SMOL2D_KEY_DOWN }, { 0xff51, SMOL2D_KEY_LEFT },
+		{ 0xff53, SMOL2D_KEY_RIGHT }, { 0xff0d, SMOL2D_KEY_ENTER },
+		{ 0xff8d, SMOL2D_KEY_ENTER }, { 0xff1b, SMOL2D_KEY_ESC },
+		{ 0xffe3, SMOL2D_KEY_CTRL }, { 0xffe4, SMOL2D_KEY_CTRL },
+		{ 0xffe1, SMOL2D_KEY_SHIFT }, { 0xffe2, SMOL2D_KEY_SHIFT },
+		{ 0xffe9, SMOL2D_KEY_ALT }, { 0xffea, SMOL2D_KEY_ALT },
+		{ 0xff09, SMOL2D_KEY_TAB }, { 'y', SMOL2D_KEY_Y }, { 'Y', SMOL2D_KEY_Y },
+		{ 'n', SMOL2D_KEY_N }, { '0', SMOL2D_KEY_0 }, { '1', SMOL2D_KEY_1 },
+		{ '5', SMOL2D_KEY_5 }, { '9', SMOL2D_KEY_9 }, { ',', SMOL2D_KEY_COMMA },
+		{ '.', SMOL2D_KEY_PERIOD }, { '-', SMOL2D_KEY_MINUS },
+		{ 0xffad, SMOL2D_KEY_MINUS }, { '=', SMOL2D_KEY_EQUALS },
+		{ '+', SMOL2D_KEY_EQUALS }, { 0xffab, SMOL2D_KEY_EQUALS },
+		{ 'a', SMOL2D_KEY_OTHER }, { 0xffbe, SMOL2D_KEY_OTHER },
+	};
+	unsigned int i;
+
+	for (i = 0; i < sizeof(keys) / sizeof(keys[0]); i++)
+		check(smol2d_code_key(smol2d_keysym_code(keys[i].keysym)) == keys[i].key);
+
+	check(smol2d_code_key(0) == SMOL2D_KEY_OTHER);
+}
+
 int main(void)
 {
 	static const unsigned int depths[] = { 1, 2, 4 };
@@ -458,6 +489,7 @@ int main(void)
 	}
 
 	test_alpha_carried();
+	test_keys();
 	test_over();
 
 	if (failures) {

@@ -173,27 +173,6 @@ int smol2d_poll(void *backend_cntx, unsigned int timeout_ms)
 	return be->qt != be->qh;
 }
 
-/* the few keys a game names */
-static enum smol2d_key whichkey(uint32_t keysym)
-{
-	switch (keysym) {
-	case ' ': return SMOL2D_KEY_SPACE;
-	case 0xff52: case 0xff97: return SMOL2D_KEY_UP;
-	case 0xff54: case 0xff99: return SMOL2D_KEY_DOWN;
-	case 0xff51: case 0xff96: return SMOL2D_KEY_LEFT;
-	case 0xff53: case 0xff98: return SMOL2D_KEY_RIGHT;
-	case 0xff0d: case 0xff8d: return SMOL2D_KEY_ENTER;
-	case 0xff1b: return SMOL2D_KEY_ESC;
-	case 0xffe3: case 0xffe4: return SMOL2D_KEY_CTRL;
-	case 0xffe1: case 0xffe2: return SMOL2D_KEY_SHIFT;
-	case 0xffe9: case 0xffea: return SMOL2D_KEY_ALT;
-	case 0xff09: return SMOL2D_KEY_TAB;
-	case 'y': case 'Y': return SMOL2D_KEY_Y;
-	case 'n': case 'N': return SMOL2D_KEY_N;
-	}
-	return SMOL2D_KEY_OTHER;
-}
-
 int smol2d_getkey(void *backend_cntx, enum smol2d_key *key, int *down)
 {
 	struct smol2d_event ev;
@@ -204,7 +183,7 @@ int smol2d_getkey(void *backend_cntx, enum smol2d_key *key, int *down)
 	while ((rc = smol2d_getevent(backend_cntx, &ev)) == 1) {
 		if (ev.type != SMOL2D_EV_KEY)
 			continue;
-		*key = whichkey(ev.keysym);
+		*key = smol2d_code_key(smol2d_keysym_code(ev.keysym));
 		*down = ev.down;
 		return 1;
 	}

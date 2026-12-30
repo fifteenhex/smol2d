@@ -714,30 +714,6 @@ uint64_t smol2d_getticks(void *backend_cntx)
 	return be ? now_ms() - be->t0_ms : 0;
 }
 
-static enum smol2d_key whichkey(uint16_t code)
-{
-	switch (code) {
-	case KEY_SPACE:		return SMOL2D_KEY_SPACE;
-	case KEY_UP:		return SMOL2D_KEY_UP;
-	case KEY_DOWN:		return SMOL2D_KEY_DOWN;
-	case KEY_LEFT:		return SMOL2D_KEY_LEFT;
-	case KEY_RIGHT:		return SMOL2D_KEY_RIGHT;
-	case KEY_ENTER:
-	case KEY_KPENTER:	return SMOL2D_KEY_ENTER;
-	case KEY_ESC:		return SMOL2D_KEY_ESC;
-	case KEY_LEFTCTRL:
-	case KEY_RIGHTCTRL:	return SMOL2D_KEY_CTRL;
-	case KEY_LEFTSHIFT:
-	case KEY_RIGHTSHIFT:	return SMOL2D_KEY_SHIFT;
-	case KEY_LEFTALT:
-	case KEY_RIGHTALT:	return SMOL2D_KEY_ALT;
-	case KEY_TAB:		return SMOL2D_KEY_TAB;
-	case KEY_Y:		return SMOL2D_KEY_Y;
-	case KEY_N:		return SMOL2D_KEY_N;
-	default:		return SMOL2D_KEY_OTHER;
-	}
-}
-
 int smol2d_getkey(void *backend_cntx, enum smol2d_key *key, int *down)
 {
 	struct nvda_backend *be = backend_cntx;
@@ -754,7 +730,7 @@ int smol2d_getkey(void *backend_cntx, enum smol2d_key *key, int *down)
 		return ret;
 
 	/* a key that repeats has not been let go, so it is still down */
-	*key = whichkey(got.code);
+	*key = smol2d_code_key(got.code);
 	*down = got.state != SMOLINPUT_RELEASED;
 	return 1;
 }

@@ -16,6 +16,8 @@
 #include <stdint.h>
 #endif
 
+#include "smol2d.h"
+
 struct smol2d_keymap {
 	uint16_t code;		/* Linux KEY_* */
 	uint32_t keysym;	/* unshifted */
@@ -126,6 +128,33 @@ static inline uint32_t smol2d_code_keysym(uint16_t code, int shift)
 								  smol2d_keymap[i].keysym;
 
 	return 0;
+}
+
+/* The smol2d_getkey() name for a key, SMOL2D_KEY_OTHER if it has none */
+static inline enum smol2d_key smol2d_code_key(uint16_t code)
+{
+	switch (code) {
+	case 57: return SMOL2D_KEY_SPACE;
+	case 103: return SMOL2D_KEY_UP;
+	case 108: return SMOL2D_KEY_DOWN;
+	case 105: return SMOL2D_KEY_LEFT;
+	case 106: return SMOL2D_KEY_RIGHT;
+	case 28: case 96: return SMOL2D_KEY_ENTER;	/* and KP_Enter */
+	case 1: return SMOL2D_KEY_ESC;
+	case 29: case 97: return SMOL2D_KEY_CTRL;
+	case 42: case 54: return SMOL2D_KEY_SHIFT;
+	case 56: case 100: return SMOL2D_KEY_ALT;
+	case 15: return SMOL2D_KEY_TAB;
+	case 21: return SMOL2D_KEY_Y;
+	case 49: return SMOL2D_KEY_N;
+	case 11: return SMOL2D_KEY_0;
+	case 2 ... 10: return (enum smol2d_key)(SMOL2D_KEY_1 + (code - 2));
+	case 51: return SMOL2D_KEY_COMMA;
+	case 52: return SMOL2D_KEY_PERIOD;
+	case 12: case 74: return SMOL2D_KEY_MINUS;	/* and KP_Subtract */
+	case 13: case 78: return SMOL2D_KEY_EQUALS;	/* and KP_Add */
+	default: return SMOL2D_KEY_OTHER;
+	}
 }
 
 #endif

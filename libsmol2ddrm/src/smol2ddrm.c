@@ -1266,60 +1266,6 @@ int smol2d_tex_renderto(void *backend_cntx, struct smol2d_tex *tex, struct smol2
 	return 0;
 }
 
-/* the few a game names, out of the hundreds an input device can send */
-static enum smol2d_key whichkey(uint16_t code)
-{
-	switch (code) {
-	case KEY_SPACE:
-		return SMOL2D_KEY_SPACE;
-	case KEY_UP:
-		return SMOL2D_KEY_UP;
-	case KEY_DOWN:
-		return SMOL2D_KEY_DOWN;
-	case KEY_LEFT:
-		return SMOL2D_KEY_LEFT;
-	case KEY_RIGHT:
-		return SMOL2D_KEY_RIGHT;
-	case KEY_ENTER:
-	case KEY_KPENTER:
-		return SMOL2D_KEY_ENTER;
-	case KEY_ESC:
-		return SMOL2D_KEY_ESC;
-	case KEY_LEFTCTRL:
-	case KEY_RIGHTCTRL:
-		return SMOL2D_KEY_CTRL;
-	case KEY_LEFTSHIFT:
-	case KEY_RIGHTSHIFT:
-		return SMOL2D_KEY_SHIFT;
-	case KEY_LEFTALT:
-	case KEY_RIGHTALT:
-		return SMOL2D_KEY_ALT;
-	case KEY_TAB:
-		return SMOL2D_KEY_TAB;
-	case KEY_Y:
-		return SMOL2D_KEY_Y;
-	case KEY_N:
-		return SMOL2D_KEY_N;
-	/* KEY_1..KEY_9 then KEY_0, in a row */
-	case KEY_1 ... KEY_9:
-		return (enum smol2d_key)(SMOL2D_KEY_1 + (code - KEY_1));
-	case KEY_0:
-		return SMOL2D_KEY_0;
-	case KEY_COMMA:
-		return SMOL2D_KEY_COMMA;
-	case KEY_DOT:
-		return SMOL2D_KEY_PERIOD;
-	case KEY_MINUS:
-	case KEY_KPMINUS:
-		return SMOL2D_KEY_MINUS;
-	case KEY_EQUAL:
-	case KEY_KPPLUS:
-		return SMOL2D_KEY_EQUALS;
-	default:
-		return SMOL2D_KEY_OTHER;
-	}
-}
-
 int smol2d_getkey(void *backend_cntx, enum smol2d_key *key, int *down)
 {
 	struct drm_backend *be = backend_cntx;
@@ -1337,7 +1283,7 @@ int smol2d_getkey(void *backend_cntx, enum smol2d_key *key, int *down)
 		return ret;
 
 	/* a key that repeats has not been let go, so it is still down */
-	*key = whichkey(got.code);
+	*key = smol2d_code_key(got.code);
 	*down = got.state != SMOLINPUT_RELEASED;
 
 	return 1;

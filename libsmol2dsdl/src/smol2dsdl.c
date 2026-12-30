@@ -606,74 +606,6 @@ int smol2d_tex_renderto(void *backend_cntx, struct smol2d_tex *tex, struct smol2
 	return 0;
 }
 
-/* the few a game names, out of everything SDL can report */
-static enum smol2d_key whichkey(SDL_Keycode code)
-{
-	switch (code) {
-	case SDLK_SPACE:
-		return SMOL2D_KEY_SPACE;
-	case SDLK_UP:
-		return SMOL2D_KEY_UP;
-	case SDLK_DOWN:
-		return SMOL2D_KEY_DOWN;
-	case SDLK_LEFT:
-		return SMOL2D_KEY_LEFT;
-	case SDLK_RIGHT:
-		return SMOL2D_KEY_RIGHT;
-	case SDLK_RETURN:
-	case SDLK_KP_ENTER:
-		return SMOL2D_KEY_ENTER;
-	case SDLK_ESCAPE:
-		return SMOL2D_KEY_ESC;
-	case SDLK_LCTRL:
-	case SDLK_RCTRL:
-		return SMOL2D_KEY_CTRL;
-	case SDLK_LSHIFT:
-	case SDLK_RSHIFT:
-		return SMOL2D_KEY_SHIFT;
-	case SDLK_LALT:
-	case SDLK_RALT:
-		return SMOL2D_KEY_ALT;
-	case SDLK_TAB:
-		return SMOL2D_KEY_TAB;
-	case SDLK_Y:
-		return SMOL2D_KEY_Y;
-	case SDLK_N:
-		return SMOL2D_KEY_N;
-	case SDLK_0 ... SDLK_9:
-		return (enum smol2d_key)(SMOL2D_KEY_0 + (code - SDLK_0));
-	case SDLK_COMMA:
-		return SMOL2D_KEY_COMMA;
-	case SDLK_PERIOD:
-		return SMOL2D_KEY_PERIOD;
-	case SDLK_MINUS:
-	case SDLK_KP_MINUS:
-		return SMOL2D_KEY_MINUS;
-	case SDLK_EQUALS:
-	case SDLK_KP_PLUS:
-		return SMOL2D_KEY_EQUALS;
-	default:
-		return SMOL2D_KEY_OTHER;
-	}
-}
-
-/*
- * Events arrive when SDL feels like handing them over, which is not when the
- * app asks, so they wait here until it does. The oldest goes first, and if the
- * app is not keeping up the oldest is what gets dropped.
- */
-static void remember(struct sdl_backend *be, const SDL_Event *event)
-{
-	unsigned int next = (be->head + 1) % SDL_arraysize(be->keys);
-
-	be->keys[be->head].key = whichkey(event->key.key);
-	be->keys[be->head].down = event->type == SDL_EVENT_KEY_DOWN;
-	be->head = next;
-
-	if (be->head == be->tail)
-		be->tail = (be->tail + 1) % SDL_arraysize(be->keys);
-}
-
 /* An SDL key as an X keysym: printable keys are their own character */
 static uint32_t sdlkeysym(SDL_Keycode k)
 {
@@ -719,6 +651,24 @@ static uint32_t sdlkeysym(SDL_Keycode k)
 	if (k >= 0x20 && k < 0x7f)
 		return (uint32_t)k;
 	return 0;
+}
+
+/*
+ * Events arrive when SDL feels like handing them over, which is not when the
+ * app asks, so they wait here until it does. The oldest goes first, and if the
+ * app is not keeping up the oldest is what gets dropped.
+ */
+static void remember(struct sdl_backend *be, const SDL_Event *event)
+{
+	unsigned int next = (be->head + 1) % SDL_arraysize(be->keys);
+	uint16_t code = smol2d_keysym_code(sdlkeysym(event->key.key));
+
+	be->keys[be->head].key = smol2d_code_key(code);
+	be->keys[be->head].down = event->type == SDL_EVENT_KEY_DOWN;
+	be->head = next;
+
+	if (be->head == be->tail)
+		be->tail = (be->tail + 1) % SDL_arraysize(be->keys);
 }
 
 static void eventpush(struct sdl_backend *be, const struct smol2d_event *ev)
