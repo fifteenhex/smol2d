@@ -639,7 +639,9 @@ bool show_key(struct show *s, const SDL_Event *event)
 		return true;
 	}
 
-	if (event->type != SDL_EVENT_KEY_DOWN || s->gone)
+	/* only in the inspector's own window: the app's keys are the app's */
+	if (event->type != SDL_EVENT_KEY_DOWN || s->gone || !s->window ||
+	    event->key.windowID != SDL_GetWindowID(s->window))
 		return false;
 
 	switch (event->key.key) {
