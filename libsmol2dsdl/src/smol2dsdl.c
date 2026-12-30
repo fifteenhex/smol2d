@@ -1323,6 +1323,12 @@ int smol2d_audio_stats(void *backend_cntx, double *fill_ms)
 	return 0;
 }
 
+/* A window is never a handed-over ring */
+int smol2d_park(void *backend_cntx)
+{
+	return backend_cntx ? 0 : -1;
+}
+
 void smol2d_close(void *backend_cntx)
 {
 	struct sdl_backend *be = backend_cntx;

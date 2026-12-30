@@ -472,6 +472,29 @@ int smol2d_setpalette(void *backend_cntx, const struct smol2d_palette *palette)
 	return 0;
 }
 
+/* Only the backbuffer, which present() reads whole every frame */
+uint8_t *smol2d_tex_map(void *backend_cntx, struct smol2d_tex *tex,
+			unsigned int *stride)
+{
+	struct nvda_backend *be = backend_cntx;
+	struct nvda_tex *t = (struct nvda_tex *)tex;
+
+	if (!be || t != &be->back || !t->pixels || !stride)
+		return NULL;
+	*stride = t->tex.w;
+	return t->pixels;
+}
+
+int smol2d_tex_touch(void *backend_cntx, struct smol2d_tex *tex,
+		     const struct smol2d_rect *rect)
+{
+	struct nvda_backend *be = backend_cntx;
+
+	if (!be || !rect)
+		return -EINVAL;
+	return tex == &be->back.tex ? 0 : -ENOSYS;
+}
+
 int smol2d_tex_load(void *backend_cntx, struct smol2d_tex *tex,
 		    const uint8_t *pixels)
 {
@@ -718,7 +741,7 @@ static enum smol2d_key whichkey(uint16_t code)
 int smol2d_getkey(void *backend_cntx, enum smol2d_key *key, int *down)
 {
 	struct nvda_backend *be = backend_cntx;
-	struct smolinput_key got;
+	struct smolinput_key got = { 0 };
 	int ret;
 
 	if (!be || !key || !down)
@@ -903,7 +926,7 @@ int smol2d_setrotation(void *c, unsigned int degrees)
 {
 	return degrees ? -ENOSYS : 0;
 }
-int smol2d_park(void *c) { return -ENOSYS; }
+int smol2d_park(void *c) { return c ? 0 : -EINVAL; }
 int smol2d_setframerate(void *c, unsigned int fps) { return -ENOSYS; }
 int smol2d_pipeline_create(void *c, const struct smol2d_op *ops,
 			   unsigned int nops, struct smol2d_pipeline **p)

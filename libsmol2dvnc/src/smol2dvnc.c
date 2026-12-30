@@ -493,6 +493,24 @@ void smol2d_tex_destroy(void *backend_cntx, struct smol2d_tex *tex)
 	free(t);
 }
 
+uint8_t *smol2d_tex_map(void *backend_cntx, struct smol2d_tex *tex,
+			unsigned int *stride)
+{
+	struct vnc_tex *t = (struct vnc_tex *)tex;
+
+	if (!backend_cntx || !t || !stride)
+		return NULL;
+	*stride = t->stride;
+	return t->px;
+}
+
+/* present() compares every row against the last frame, so nothing to note */
+int smol2d_tex_touch(void *backend_cntx, struct smol2d_tex *tex,
+		     const struct smol2d_rect *rect)
+{
+	return backend_cntx && tex && rect ? 0 : -1;
+}
+
 int smol2d_tex_load(void *backend_cntx, struct smol2d_tex *tex, const uint8_t *pixels)
 {
 	struct vnc_backend *be = backend_cntx;
