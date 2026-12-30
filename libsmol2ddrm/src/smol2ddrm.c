@@ -703,6 +703,7 @@ void smol2ddrm_backend_destroy(struct drm_backend *be)
 	if (be->haskeyboard)
 		smolinput_close(&be->keyboard);
 
+	smol2ddrm_veu_teardown(be);
 	smol2ddrm_ge_close(be);
 	smol2ddrm_tex_release(be, &be->backbuffer);
 	for (i = 0; i < be->nscanout; i++)

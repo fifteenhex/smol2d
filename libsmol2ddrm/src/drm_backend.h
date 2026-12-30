@@ -274,6 +274,11 @@ static inline void smol2ddrm_ring_close(struct drm_backend *be) { (void) be; }
 /* scale.c: a backbuffer smaller than the display */
 int smol2ddrm_present_scaled(struct drm_backend *be, struct drm_tex *out,
 			     const struct drm_tex *frame);
+#ifdef SMOL2D_HAVE_VEU
+void smol2ddrm_veu_teardown(struct drm_backend *be);
+#else
+static inline void smol2ddrm_veu_teardown(struct drm_backend *be) { (void) be; }
+#endif
 
 /* ge.c: the SigmaStar 2D engine */
 #ifdef SMOL2D_HAVE_GE

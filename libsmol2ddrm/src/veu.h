@@ -3,8 +3,10 @@
 #ifndef _SMOL2D_VEU_H
 #define _SMOL2D_VEU_H
 
+#ifndef NOLIBC
 #include <stdint.h>
 #include <stddef.h>
+#endif
 
 /*
  * The VEU: the scaler and colour converter in Renesas SH-Mobile parts, driven
@@ -40,7 +42,7 @@ int veu_start(struct veu *v, uint32_t src, unsigned int sw, unsigned int sh,
 	      unsigned int sstride, uint32_t dst, unsigned int dw,
 	      unsigned int dh, unsigned int dstride, unsigned int drows);
 
-/* 0 once the last job has finished; blocks on the engine's interrupt */
+/* 0 once the last job has finished, -1 if the engine never finished it */
 int veu_wait(struct veu *v);
 
 /*

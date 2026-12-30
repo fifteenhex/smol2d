@@ -4,6 +4,11 @@
  */
 #include "drm_backend.h"
 
+#if defined(SMOL2D_HAVE_VEU) && !defined(NOLIBC)
+#include <sys/stat.h>
+#include <sys/sysmacros.h>
+#endif
+
 #ifdef SMOL2D_HAVE_VEU
 /*
  * Everything the engine needs before it can be used: itself, somewhere to put
@@ -29,10 +34,14 @@
 static void veu_setup(struct drm_backend *be)
 {
 	size_t need = (size_t)be->backbuffer.tex.w * be->backbuffer.tex.h * 2;
-	unsigned int i;
+	unsigned int i, card = 0;
+	struct stat st;
 
 	if (!getenv("SMOL2D_VEU"))
 		return;
+
+	if (be->card >= 0 && !fstat(be->card, &st))
+		card = minor(st.st_rdev);
 
 	be->veu = veu_open();
 	if (!be->veu)
@@ -43,7 +52,7 @@ static void veu_setup(struct drm_backend *be)
 		goto give_up;
 
 	for (i = 0; i < be->nscanout; i++) {
-		be->scanout_phys[i] = veu_fb_phys(0, be->scanout[i].buffer.fbid);
+		be->scanout_phys[i] = veu_fb_phys(card, be->scanout[i].buffer.fbid);
 		if (!be->scanout_phys[i])
 			goto give_up;
 	}
@@ -54,7 +63,7 @@ give_up:
 	be->veu = NULL;
 }
 
-static void veu_teardown(struct drm_backend *be)
+void smol2ddrm_veu_teardown(struct drm_backend *be)
 {
 	if (be->veu) {
 		veu_close(be->veu);
@@ -63,7 +72,6 @@ static void veu_teardown(struct drm_backend *be)
 }
 #else
 static void veu_setup(struct drm_backend *be) { (void) be; }
-static void veu_teardown(struct drm_backend *be) { (void) be; }
 #endif
 
 /*
@@ -93,13 +101,11 @@ int smol2ddrm_present_scaled(struct drm_backend *be, struct drm_tex *out,
 
 		if (!veu_start(be->veu, be->stage_phys, sw, sh, sw * 2,
 			       be->scanout_phys[be->back], dw, dh,
-			       out->stride, dh)) {
-			veu_wait(be->veu);
+			       out->stride, dh) && !veu_wait(be->veu))
 			return 0;
-		}
 
 		/* it has stopped answering: finish this frame on the CPU */
-		veu_teardown(be);
+		smol2ddrm_veu_teardown(be);
 	}
 #endif
 
@@ -157,7 +163,7 @@ int smol2d_setsource(void *backend_cntx, unsigned int w, unsigned int h)
 	if (replace_backbuffer(be, w, h))
 		return -1;
 
-	veu_teardown(be);
+	smol2ddrm_veu_teardown(be);
 	be->scaling = w != be->mode.hdisplay || h != be->mode.vdisplay;
 	if (!be->scaling)
 		return 0;
