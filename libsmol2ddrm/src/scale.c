@@ -74,6 +74,26 @@ void smol2ddrm_veu_teardown(struct drm_backend *be)
 static void veu_setup(struct drm_backend *be) { (void) be; }
 #endif
 
+/* A 16 bit picture turned round in place */
+static void turn16(uint8_t *pixels, unsigned int stride, unsigned int w,
+		   unsigned int h)
+{
+	unsigned int y, x;
+
+	for (y = 0; y < (h + 1) / 2; y++) {
+		uint16_t *top = (uint16_t *)(pixels + (size_t)y * stride);
+		uint16_t *bot = (uint16_t *)(pixels + (size_t)(h - 1 - y) * stride);
+		unsigned int n = top == bot ? w / 2 : w;
+
+		for (x = 0; x < n; x++) {
+			uint16_t p = top[x];
+
+			top[x] = bot[w - 1 - x];
+			bot[w - 1 - x] = p;
+		}
+	}
+}
+
 /*
  * A frame smaller than the display, stretched on the way out: nearest
  * neighbour, the palette applied in the same pass, into the scan-out buffer
@@ -95,7 +115,7 @@ int smol2ddrm_present_scaled(struct drm_backend *be, struct drm_tex *out,
 	 * purpose - see the note above veu_setup() for why sharing the work
 	 * does not pay.
 	 */
-	if (be->veu && be->cs == SMOL2D_CS_C8) {
+	if (be->veu && be->cs == SMOL2D_CS_C8 && !be->rot180) {
 		smol2d_c8_copy_lut16(be->stage, sw * 2, frame->pixels, sw, sh,
 				     be->lut16, false);
 
@@ -116,6 +136,8 @@ int smol2ddrm_present_scaled(struct drm_backend *be, struct drm_tex *out,
 	else
 		smol2d_px_scale16(out->pixels, out->stride, dw, dh,
 				  frame->pixels, frame->stride, sw, sh);
+	if (be->rot180)
+		turn16(out->pixels, out->stride, dw, dh);
 	smol2ddrm_surface_sync(out, DMA_BUF_SYNC_END | DMA_BUF_SYNC_WRITE);
 
 	return 0;

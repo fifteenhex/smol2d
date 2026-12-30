@@ -374,6 +374,65 @@ static void scaled(void)
 	owner_destroy(&o);
 }
 
+/* Stretched and turned: the top left corner of the frame lands bottom right */
+static void scaled_turned(void)
+{
+	struct smol2d_surface surface;
+	struct smol2d_tex *bb, *tex;
+	struct owner o;
+	struct smol2d_op op = { 0 };
+	struct smol2d_pipeline *pipeline;
+	uint16_t wbar = (uint16_t)smol2d_colour_pixel(SMOL2D_CS_RGB565, &bar);
+	uint16_t wsky = (uint16_t)smol2d_colour_pixel(SMOL2D_CS_RGB565, &sky);
+	unsigned int x, y;
+	void *be;
+
+	printf("-- RGB565 into RG16, stretched and turned\n");
+
+	if (owner_create(&o, 2)) {
+		check(!"owner_create");
+		return;
+	}
+
+	surface.fd = o.fd;
+	surface.width = W;
+	surface.height = H;
+	surface.stride = o.stride;
+	surface.fourcc = DRM_FORMAT_RGB565;
+
+	if (smol2d_init_surfaces(&be, SMOL2D_CS_RGB565, &surface, 1)) {
+		check(!"init");
+		owner_destroy(&o);
+		return;
+	}
+
+	check(!smol2d_setrotation(be, 180));
+	check(!smol2d_setsource(be, W / 2, H / 2));
+	bb = smol2d_getbackbuffer(be);
+
+	op.type = SMOL2D_OP_FILL;
+	op.dst = bb;
+	op.fill.rect.w = W / 4;
+	op.fill.rect.h = H / 4;
+	op.fill.colour = bar;
+	check(!smol2d_pipeline_create(be, &op, 1, &pipeline));
+	check(!smol2d_tex_clear(be, bb, &sky));
+	check(!smol2d_pipeline_run(be, pipeline));
+	check(!smol2d_present(be));
+	smol2d_pipeline_destroy(be, pipeline);
+
+	for (y = 0; y < H; y++)
+		for (x = 0; x < W; x++)
+			check(((uint16_t *)(o.pixels + (size_t)y * o.stride))[x] ==
+			      (x >= W / 2 && y >= H / 2 ? wbar : wsky));
+
+	/* and nothing past what a dumb buffer can be */
+	check(smol2d_tex_create(be, &tex, 0x10000, 1));
+
+	smol2d_close(be);
+	owner_destroy(&o);
+}
+
 /* How many times this process has a memfd called name mapped */
 static int mappings(const char *name)
 {
@@ -497,6 +556,7 @@ int main(void)
 		runcase(&cases[i]);
 
 	scaled();
+	scaled_turned();
 	ring_without_bus();
 
 	refused("ARGB8888 into RG16 is refused", SMOL2D_CS_ARGB8888, DRM_FORMAT_RGB565);

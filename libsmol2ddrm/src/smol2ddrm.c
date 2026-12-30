@@ -350,6 +350,10 @@ void smol2ddrm_tex_reset(struct drm_tex *t, unsigned int width, unsigned int hei
 int smol2ddrm_tex_init(struct drm_backend *be, struct drm_tex *t,
 		       unsigned int width, unsigned int height)
 {
+	/* what a dumb buffer can be, and it keeps the stride sums in range */
+	if (!width || !height || width > 0xffff || height > 0xffff)
+		return -1;
+
 	smol2ddrm_tex_reset(t, width, height);
 
 	if (ge_active(be) && !tex_dumb(be, t)) {
@@ -1700,6 +1704,8 @@ static void flip_wait(struct drm_backend *be)
 		ssize_t n = read(be->card, buf, sizeof(buf));
 		ssize_t at = 0;
 
+		if (n < 0 && errno == EINTR)
+			continue;
 		if (n <= 0) {
 			be->flipping = false;
 			break;

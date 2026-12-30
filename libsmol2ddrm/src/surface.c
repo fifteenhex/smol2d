@@ -17,7 +17,8 @@ static int surface_import(struct drm_backend *be, struct drm_tex *t,
 	uint8_t bpp = smol2ddrm_surfacebpp(be->cs, fourcc);
 	void *mapped;
 
-	if (surface->fd < 0 || !surface->width || !surface->height) {
+	if (surface->fd < 0 || !surface->width || !surface->height ||
+	    surface->width > 0xffff || surface->height > 0xffff) {
 		printf("smol2d: no surface to draw into\n");
 		return -1;
 	}
