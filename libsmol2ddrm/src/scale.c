@@ -115,6 +115,24 @@ int smol2ddrm_present_scaled(struct drm_backend *be, struct drm_tex *out,
 	return 0;
 }
 
+/* A new backbuffer of w x h; the old one is kept if there is no room for it */
+static int replace_backbuffer(struct drm_backend *be, unsigned int w,
+			      unsigned int h)
+{
+	struct drm_tex t;
+
+	if (smol2ddrm_tex_init(be, &t, w, h))
+		return -1;
+
+	smol2ddrm_tex_release(be, &be->backbuffer);
+	be->backbuffer = t;
+	be->backbuffer.builtin = true;
+	smol2ddrm_ge_freepresentjobs(be);
+	smol2ddrm_damage_all(be);
+
+	return 0;
+}
+
 int smol2d_setsource(void *backend_cntx, unsigned int w, unsigned int h)
 {
 	struct drm_backend *be = backend_cntx;
@@ -133,23 +151,16 @@ int smol2d_setsource(void *backend_cntx, unsigned int w, unsigned int h)
 	if (be->cs != SMOL2D_CS_C8 && smol2d_cs_bpp(be->cs) != 2)
 		return -1;
 
-	if (w == be->mode.hdisplay && h == be->mode.vdisplay) {
-		veu_teardown(be);
-		be->scaling = false;
+	if (w == be->backbuffer.tex.w && h == be->backbuffer.tex.h)
 		return 0;
-	}
 
-	smol2ddrm_tex_release(be, &be->backbuffer);
-	if (smol2ddrm_tex_init(be, &be->backbuffer, w, h)) {
-		/* leave the caller with the backbuffer it had */
-		if (!smol2ddrm_tex_init(be, &be->backbuffer, be->mode.hdisplay,
-					be->mode.vdisplay))
-			be->backbuffer.builtin = true;
+	if (replace_backbuffer(be, w, h))
 		return -1;
-	}
-	be->backbuffer.builtin = true;
-	be->scaling = true;
-	smol2ddrm_damage_all(be);
+
+	veu_teardown(be);
+	be->scaling = w != be->mode.hdisplay || h != be->mode.vdisplay;
+	if (!be->scaling)
+		return 0;
 
 	veu_setup(be);
 

@@ -319,6 +319,61 @@ static void runcase(const struct testcase *tc)
 	owner_destroy(&o);
 }
 
+/* A smaller backbuffer stretched to the surface, then the full size again */
+static void scaled(void)
+{
+	struct smol2d_surface surface;
+	struct smol2d_tex *bb;
+	struct owner o;
+	uint16_t want = (uint16_t)smol2d_colour_pixel(SMOL2D_CS_RGB565, &bar);
+	uint8_t *frame;
+	unsigned int x, y;
+	void *be;
+
+	printf("-- RGB565 into RG16, stretched and back\n");
+
+	if (owner_create(&o, 2)) {
+		check(!"owner_create");
+		return;
+	}
+
+	surface.fd = o.fd;
+	surface.width = W;
+	surface.height = H;
+	surface.stride = o.stride;
+	surface.fourcc = DRM_FORMAT_RGB565;
+
+	if (smol2d_init_surfaces(&be, SMOL2D_CS_RGB565, &surface, 1)) {
+		check(!"init");
+		owner_destroy(&o);
+		return;
+	}
+
+	check(!smol2d_setsource(be, W / 2, H / 2));
+	bb = smol2d_getbackbuffer(be);
+	check(bb->w == W / 2 && bb->h == H / 2);
+	check(!smol2d_tex_clear(be, bb, &bar));
+	check(!smol2d_present(be));
+	for (y = 0; y < H; y++)
+		for (x = 0; x < W; x++)
+			check(((uint16_t *)(o.pixels + (size_t)y * o.stride))[x] == want);
+
+	/* bigger than the display is refused and changes nothing */
+	check(smol2d_setsource(be, W * 2, H));
+	bb = smol2d_getbackbuffer(be);
+	check(bb->w == W / 2 && bb->h == H / 2);
+
+	check(!smol2d_setsource(be, W, H));
+	check(!drawframe(be, SMOL2D_CS_RGB565));
+	frame = calloc(W * 2, H);
+	handframe(frame, SMOL2D_CS_RGB565);
+	expectsurface(&o, frame, SMOL2D_CS_RGB565, 2, 0, NULL, NULL);
+	free(frame);
+
+	smol2d_close(be);
+	owner_destroy(&o);
+}
+
 static void refused(const char *name, enum smol2d_colourspace cs, uint32_t fourcc)
 {
 	struct owner o;
@@ -385,6 +440,8 @@ int main(void)
 
 	for (i = 0; i < sizeof(cases) / sizeof(cases[0]); i++)
 		runcase(&cases[i]);
+
+	scaled();
 
 	refused("ARGB8888 into RG16 is refused", SMOL2D_CS_ARGB8888, DRM_FORMAT_RGB565);
 	refused("ARGB4444 into AR15 is refused", SMOL2D_CS_ARGB4444, DRM_FORMAT_ARGB1555);

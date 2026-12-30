@@ -299,6 +299,7 @@ static inline bool ge_active(const struct drm_backend *be)
 void smol2ddrm_ge_init(struct drm_backend *be);
 const char *smol2ddrm_ge_open(struct drm_backend *be);
 void smol2ddrm_ge_close(struct drm_backend *be);
+void smol2ddrm_ge_freepresentjobs(struct drm_backend *be);
 bool smol2ddrm_ge_register(struct drm_backend *be, struct drm_tex *t);
 void smol2ddrm_ge_unregister(struct drm_backend *be, struct drm_tex *t);
 bool smol2ddrm_ge_reaches(const struct drm_backend *be, const struct drm_tex *src,
@@ -334,6 +335,11 @@ static inline const char *smol2ddrm_ge_open(struct drm_backend *be)
 }
 
 static inline void smol2ddrm_ge_close(struct drm_backend *be)
+{
+	(void)be;
+}
+
+static inline void smol2ddrm_ge_freepresentjobs(struct drm_backend *be)
 {
 	(void)be;
 }
