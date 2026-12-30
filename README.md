@@ -37,7 +37,8 @@ across rather than blending with it; the display does the composing.
 The DRM backend draws true colour through the SoC's 2D engine (the GE) with
 libge, and does everything on the CPU where it cannot: no device, an indexed
 session, a surface the engine cannot reach. It says which at open. libge is
-expected next door (`../libge`) or wherever `LIBGEDIR` says; without it the
+the submodule (`git submodule update --init libge`), a checkout next door
+(`../libge`) or wherever `LIBGEDIR` says; without it the
 backend is the software paths.
 
     SMOL2D_ROTATE=180         the panel is upside down, turn the frame round

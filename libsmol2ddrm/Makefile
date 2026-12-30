@@ -6,9 +6,9 @@ CFLAGS += -I../include -isystem ../smoldrm -isystem ../smolinput -O2 -Wall -Wext
 
 SRCS = smol2ddrm.c surface.c scale.c
 
-# The SigmaStar 2D engine, through libge: checked out next door or wherever
-# LIBGEDIR says. Without it the backend draws in software.
-LIBGEDIR ?= ../../libge
+# The SigmaStar 2D engine, through libge: the submodule, a checkout next door,
+# or wherever LIBGEDIR says. Without it the backend draws in software.
+LIBGEDIR ?= $(patsubst %/libge.c,%,$(firstword $(wildcard ../libge/libge.c ../../libge/libge.c)))
 ifneq (,$(wildcard $(LIBGEDIR)/libge.c))
 CFLAGS += -DSMOL2D_HAVE_GE -I$(LIBGEDIR)
 SRCS += ge.c

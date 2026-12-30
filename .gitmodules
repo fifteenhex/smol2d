@@ -10,3 +10,6 @@
 [submodule "smolrfb"]
 	path = smolrfb
 	url = ../smolrfb.git
+[submodule "libge"]
+	path = libge
+	url = https://github.com/linux-chenxing/libge.git
