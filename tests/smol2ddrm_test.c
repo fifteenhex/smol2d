@@ -374,6 +374,61 @@ static void scaled(void)
 	owner_destroy(&o);
 }
 
+/* How many times this process has a memfd called name mapped */
+static int mappings(const char *name)
+{
+	char line[512], want[64];
+	FILE *f = fopen("/proc/self/maps", "r");
+	int n = 0;
+
+	snprintf(want, sizeof(want), "/memfd:%s ", name);
+	if (!f)
+		return -1;
+	while (fgets(line, sizeof(line), f))
+		n += strstr(line, want) != NULL;
+	fclose(f);
+
+	return n;
+}
+
+/*
+ * A ring with no way to say which buffer is finished is cut down to its first
+ * buffer, and the others are let go.
+ */
+static void ring_without_bus(void)
+{
+	struct smol2d_surface surfaces[2];
+	struct owner o[2];
+	void *be;
+	unsigned int i;
+
+	printf("-- a ring with nobody to flip it uses one buffer\n");
+
+	for (i = 0; i < 2; i++) {
+		if (owner_create(&o[i], 2)) {
+			check(!"owner_create");
+			return;
+		}
+		surfaces[i].fd = o[i].fd;
+		surfaces[i].width = W;
+		surfaces[i].height = H;
+		surfaces[i].stride = o[i].stride;
+		surfaces[i].fourcc = DRM_FORMAT_RGB565;
+	}
+
+	if (smol2d_init_surfaces(&be, SMOL2D_CS_RGB565, surfaces, 2)) {
+		check(!"init");
+	} else {
+		/* the test's own two, and the one buffer the backend kept */
+		check(mappings("smol2d-surface") == 3);
+		check(!drawframe(be, SMOL2D_CS_RGB565));
+		smol2d_close(be);
+	}
+
+	for (i = 0; i < 2; i++)
+		owner_destroy(&o[i]);
+}
+
 static void refused(const char *name, enum smol2d_colourspace cs, uint32_t fourcc)
 {
 	struct owner o;
@@ -442,6 +497,7 @@ int main(void)
 		runcase(&cases[i]);
 
 	scaled();
+	ring_without_bus();
 
 	refused("ARGB8888 into RG16 is refused", SMOL2D_CS_ARGB8888, DRM_FORMAT_RGB565);
 	refused("ARGB4444 into AR15 is refused", SMOL2D_CS_ARGB4444, DRM_FORMAT_ARGB1555);

@@ -123,7 +123,8 @@ int smol2d_init_surfaces(void **backend_cntx, enum smol2d_colourspace cs,
 		if (!smol2ddrm_ring_live(be)) {
 			printf("smol2d: no way to say a frame is finished, so using one buffer of %u\n",
 			       nsurfaces);
-			be->nscanout = 1;
+			while (be->nscanout > 1)
+				smol2ddrm_tex_release(be, &be->scanout[--be->nscanout]);
 		}
 	}
 

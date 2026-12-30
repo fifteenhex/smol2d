@@ -703,6 +703,7 @@ void smol2ddrm_backend_destroy(struct drm_backend *be)
 	if (be->haskeyboard)
 		smolinput_close(&be->keyboard);
 
+	smol2ddrm_ring_close(be);
 	smol2ddrm_veu_teardown(be);
 	smol2ddrm_ge_close(be);
 	smol2ddrm_tex_release(be, &be->backbuffer);
@@ -2084,6 +2085,5 @@ void smol2d_close(void *backend_cntx)
 	if (!backend_cntx)
 		return;
 
-	smol2ddrm_ring_close(backend_cntx);
 	smol2ddrm_backend_destroy(backend_cntx);
 }
