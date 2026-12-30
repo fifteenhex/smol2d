@@ -1133,36 +1133,42 @@ static inline void smol2d_rgb565_copy_argb32(void *dst, unsigned int dstpitch,
 					     int rot180)
 {
 	uint16_t line[SMOL2D_ROW_MAX];
-	unsigned int row, col;
-
-	if (w > SMOL2D_ROW_MAX)
-		return;
+	unsigned int row, col, x0, n;
 
 	for (row = 0; row < h; row++) {
+		const uint8_t *from = (const uint8_t *)src +
+			(size_t)(rot180 ? h - 1 - row : row) * srcpitch;
 		uint32_t *d = (uint32_t *)((uint8_t *)dst + (size_t)row * dstpitch);
-		const uint16_t *s = line;
-		int step = 1;
 
-		memcpy(line, (const uint8_t *)src +
-			     (size_t)(rot180 ? h - 1 - row : row) * srcpitch,
-		       (size_t)w * sizeof(line[0]));
+		/* a row longer than the buffer goes a buffer-full at a time */
+		for (x0 = 0; x0 < w; x0 += n) {
+			const uint16_t *s = line;
+			int step = 1;
 
-		if (rot180) {
-			s += w - 1;
-			step = -1;
-		}
+			n = w - x0 < SMOL2D_ROW_MAX ? w - x0 : SMOL2D_ROW_MAX;
 
-		for (col = 0; col < w; col++, s += step) {
-			uint32_t p = *s;
-			uint32_t r = (p >> 11) & 0x1f;
-			uint32_t g = (p >> 5) & 0x3f;
-			uint32_t b = p & 0x1f;
+			if (rot180) {
+				memcpy(line, from + (size_t)(w - x0 - n) * sizeof(line[0]),
+				       (size_t)n * sizeof(line[0]));
+				s += n - 1;
+				step = -1;
+			} else {
+				memcpy(line, from + (size_t)x0 * sizeof(line[0]),
+				       (size_t)n * sizeof(line[0]));
+			}
 
-			r = (r << 3) | (r >> 2);
-			g = (g << 2) | (g >> 4);
-			b = (b << 3) | (b >> 2);
+			for (col = 0; col < n; col++, s += step) {
+				uint32_t p = *s;
+				uint32_t r = (p >> 11) & 0x1f;
+				uint32_t g = (p >> 5) & 0x3f;
+				uint32_t b = p & 0x1f;
 
-			*d++ = 0xff000000u | (r << 16) | (g << 8) | b;
+				r = (r << 3) | (r >> 2);
+				g = (g << 2) | (g >> 4);
+				b = (b << 3) | (b >> 2);
+
+				*d++ = 0xff000000u | (r << 16) | (g << 8) | b;
+			}
 		}
 	}
 }

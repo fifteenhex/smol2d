@@ -7,6 +7,9 @@
 #include <stdlib.h>
 #include <string.h>
 
+/* small, so the row buffer in rgb565_copy_argb32 fills several times a row */
+#define SMOL2D_ROW_MAX	8
+
 #include <smol2d.h>
 #include <smol2d_keys.h>
 
@@ -471,6 +474,36 @@ static void test_keys(void)
 	check(smol2d_code_key(0) == SMOL2D_KEY_OTHER);
 }
 
+/* RGB565 to ARGB8888, rows longer than the row buffer, both ways round */
+static void test_rgb565_argb32(void)
+{
+	enum { CW = 21, CH = 3 };
+	uint16_t src[CH][CW + 2];
+	uint32_t dst[CH][CW];
+	unsigned int x, y;
+	int rot;
+
+	for (y = 0; y < CH; y++)
+		for (x = 0; x < CW + 2; x++)
+			src[y][x] = (uint16_t)(y * 0x1111 + x * 0x0841);
+
+	for (rot = 0; rot < 2; rot++) {
+		memset(dst, 0, sizeof(dst));
+		smol2d_rgb565_copy_argb32(dst, sizeof(dst[0]), &src[0][0],
+					  sizeof(src[0]), CW, CH, rot);
+		for (y = 0; y < CH; y++)
+			for (x = 0; x < CW; x++) {
+				uint16_t p = rot ? src[CH - 1 - y][CW - 1 - x] : src[y][x];
+				uint32_t r = (p >> 11) & 0x1f, g = (p >> 5) & 0x3f, b = p & 0x1f;
+
+				check(dst[y][x] == (0xff000000u |
+						    (((r << 3) | (r >> 2)) << 16) |
+						    (((g << 2) | (g >> 4)) << 8) |
+						    ((b << 3) | (b >> 2))));
+			}
+	}
+}
+
 int main(void)
 {
 	static const unsigned int depths[] = { 1, 2, 4 };
@@ -490,6 +523,7 @@ int main(void)
 
 	test_alpha_carried();
 	test_keys();
+	test_rgb565_argb32();
 	test_over();
 
 	if (failures) {

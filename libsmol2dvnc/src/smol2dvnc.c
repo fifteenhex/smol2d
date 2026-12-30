@@ -839,7 +839,8 @@ int smol2d_present(void *backend_cntx)
 		uint64_t now = now_ns();
 
 		while (now < be->next) {
-			smol2d_poll(be, (unsigned int)((be->next - now) / 1000000ull));
+			/* rounded up: 0 would spin for the last millisecond */
+			smol2d_poll(be, (unsigned int)((be->next - now + 999999ull) / 1000000ull));
 			now = now_ns();
 		}
 		be->next += be->period;
