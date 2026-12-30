@@ -6,157 +6,118 @@
 - SDL backend for easier development/testing.
 - Pull in smolinput and smolalsa to do input and sound too.
 
-## Picking the mode on the DRM backend
+## Backends
 
-The DRM backend scans out the connector's preferred mode, which on a big
-monitor is more pixels than a slow machine can push. Ask for another one the
-connector offers with
+A program is written against `include/smol2d.h` and linked with one backend:
 
-    SMOL2D_MODE=<w>x<h>[@<hz>]   e.g. 640x480; without a rate the highest wins
+| library         | draws on                                        | needs                           |
+| --------------- | ----------------------------------------------- | ------------------------------- |
+| `libsmol2ddrm`  | DRM/KMS, or a dma-buf another process scans out | smoldrm, smolinput (submodules) |
+| `libsmol2dsdl`  | an SDL3 window                                  | `libsdl3-dev`                   |
+| `libsmol2dvnc`  | a VNC socket                                    | smolrfb (submodule)             |
+| `libsmol2dnvda` | a GeForce 6/7, scaling on the card; C8 only     | smolnvda (`SMOLNVDA=`)          |
 
-A 640x480 C8 frame is 300 KB against 2 MB at 1920x1080, and the monitor does
-the scaling. No match keeps the preferred mode.
+`include/smol2d.h` is the API and its documentation. The software drawing
+paths are inlines in that header, so every backend draws the same pixels.
 
-## Colourspaces
+Colourspaces: `SMOL2D_CS_C8` (indexed), `RGB565`, `ARGB8888`, `ARGB4444` and
+`ARGB1555`. A session uses one throughout: backbuffer, textures, loaded pixels
+and colour keys.
 
-A session is one of `SMOL2D_CS_C8` (indexed, a palette), `SMOL2D_CS_RGB565`,
-`SMOL2D_CS_ARGB8888`, `SMOL2D_CS_ARGB4444` or `SMOL2D_CS_ARGB1555` throughout:
-the backbuffer, every texture, the pixels given to `smol2d_tex_load()` and the
-key given to `smol2d_tex_setkey()` are all in it. See the top of
-`include/smol2d.h` for what a pixel is in each.
+## Building
 
-The colourspaces with alpha are for a layer the display composes over
-something else - a menu over a game. A `struct smol2d_colour` is opaque
-unless its `transparency` says otherwise (`SMOL2D_COLOUR_NONE` is nothing at
-all, `smol2d_colour_argb()` takes an alpha), so clearing an overlay to
-see-through is `smol2d_tex_clear(be, backbuffer, &none)`. Blits carry alpha
-across rather than blending with it; the display does the composing.
+    git submodule update --init smoldrm smolinput smolrfb libge
+    make                    # backends and demos
+    make test               # tests/, no display needed
 
-## The DRM backend on a SigmaStar
+Options:
 
-The DRM backend draws true colour through the SoC's 2D engine (the GE) with
-libge, and does everything on the CPU where it cannot: no device, an indexed
-session, a surface the engine cannot reach. It says which at open. libge is
-the submodule (`git submodule update --init libge`), a checkout next door
-(`../libge`) or wherever `LIBGEDIR` says; without it the
-backend is the software paths.
+- `NOLIBCDIR=<linux>/tools/include/nolibc`: also build `libsmol2ddrm_nolibc.a`
+  and the nolibc demos (v6.16 or later; CI uses v7.4).
+- `CROSS_COMPILER=m68k-linux-gnu-`: cross compile; `UAPIDIR=` for the
+  target's kernel headers under nolibc.
+- `LIBGEDIR=`: libge for the SigmaStar GE, if not the `libge` submodule or
+  `../libge`. Without it the DRM backend draws in software.
+- `SMOLRFBDIR=`: smolrfb, if not the submodule. Without it there is no VNC
+  backend.
+- `WERROR=1`, `EXTRA_CFLAGS=`: as CI uses them.
 
-    SMOL2D_ROTATE=180         the panel is upside down, turn the frame round
-    SMOL2D_NOGE=1             software only, for comparing
-    SMOL2D_GE_MIN_PIXELS=n    fills smaller than n pixels stay on the CPU (4096)
+The nvda backend is built on its own: `make -C libsmol2dnvda SMOLNVDA=<smolnvda>`.
 
-## Keys on the DRM backend
+## Environment
 
-The DRM backend reads a Linux input device through smolinput (a submodule),
-and `smol2d_getkey()` hands out the few keys a game names. Without a keyboard
-it says nothing happened, so a demo that only watches the clock still runs.
+DRM backend (and nvda where marked):
 
-    SMOL2D_KEYBOARD=/dev/input/eventN  the device to read, else the best one found
-    SMOL2D_DRM_CARD=/dev/dri/cardN     the card to draw on
-    SMOL_SEAT=<dir>                    a seat (smolutils): the card and the
-                                       keyboard are looked for in there first
+| variable                                       | effect                                                                                               |
+| ---------------------------------------------- | ---------------------------------------------------------------------------------------------------- |
+| `SMOL2D_DRM_CARD=/dev/dri/cardN`               | the card (drm, nvda)                                                                                 |
+| `SMOL2D_MODE=WxH[@Hz]`                         | a mode other than the preferred one; without a rate the highest wins (`SMOL2D_DRM_MODE` is the same) |
+| `SMOL2D_KEYBOARD=/dev/input/eventN`            | the keyboard, else the best one found (drm, nvda)                                                    |
+| `SMOL_SEAT=<dir>`                              | a smolutils seat: the card and keyboard are looked for there first                                   |
+| `SMOL2D_ROTATE=180`                            | the panel is upside down                                                                             |
+| `SMOL2D_C8=emulated\|packed`                   | what a C8 session becomes: C8 expanded on the CPU, or packed for a host that expands it              |
+| `SMOL2D_NOGE=1`                                | do not use the SigmaStar GE                                                                          |
+| `SMOL2D_GE_MIN_PIXELS=n`                       | fills smaller than this stay on the CPU (4096)                                                       |
+| `SMOL2D_VEU=1`                                 | stretch with the SH-Mobile VEU rather than the CPU                                                   |
+| `SMOL2D_SURFACE*`                              | draw into another process's buffers, see below                                                       |
+| `SMOL2D_DRM_NOFLIP=1`, `SMOL2D_DRM_NOVBLANK=1` | debugging: no page flips, no vblank wait                                                             |
+| `SMOL2D_DRM_VERBOSE=1`, `SMOL2D_STAMP=1`       | debugging: say more at open, time every frame                                                        |
 
-## Drawing into somebody else's surface
+Other backends:
 
-Only one process can be DRM master. When a daemon owns the display it can
-hand an app one of its buffers instead, and the app draws into that: no
-mastering, no modeset, no flip, `smol2d_present()` is the pass that gets the
-frame into the surface. An app needs no change; the owner sets
+| variable                      | effect                                                                    |
+| ----------------------------- | ------------------------------------------------------------------------- |
+| `SMOL2D_SDL_SIZE=WxH`         | the window size (sdl)                                                     |
+| `SMOL2D_SHOW=1\|step\|step:N` | the frame inspector, see below (sdl)                                      |
+| `SMOL2D_SHOW_DELAY=ms`        | how long the inspector holds each stop (60)                               |
+| `SMOL2D_VNC=port`             | listen there (5900)                                                       |
+| `SMOL2D_VNC_BIND=addr`        | on that address (127.0.0.1)                                               |
+| `SMOL2D_VNC_SIZE=WxH`         | the first size (640x480)                                                  |
+| `SMOL2D_VNC_NAME=name`        | the viewers' title                                                        |
+| `SMOL2D_NVDA_CHECK=1`         | check every scanned-out pixel against the expected scaling (slow)         |
+| `SMOL2D_NVDA_SHOT=path`       | save a frame as PPM; `_SHOT_AT=n` which frame, `_SHOT_EVERY=n` keep going |
 
-    SMOL2D_SURFACE_FD=<n>                     an inherited dma-buf fd
+## Drawing into another process's buffers
+
+When a daemon owns the display, it can hand a program dma-buf fds instead and
+the DRM backend draws into those, with no modeset and no DRM master. The
+program needs no change; the owner sets, before exec:
+
+    SMOL2D_SURFACE_FD=<fd>                    one buffer (frames tear)
+    SMOL2D_SURFACE_FDS=<fd>,<fd>[,...]        a ring of up to four
     SMOL2D_SURFACE=<w>x<h>:<fourcc>:<stride>  e.g. 640x480:RG16:1280
+    SMOL2D_SURFACE_SHOW=<topic>               smolbus topic: this buffer is finished
+    SMOL2D_SURFACE_PANEL=<topic>              smolbus topic: this buffer is on the panel
 
-before exec, and `smol2d_init()` takes that route. The surface's fourcc has
-to be what the session can be presented into: RG16 for RGB565 (and for C8,
-palette applied on the way), AR24 or XR24 for ARGB8888, AR12 for ARGB4444,
-AR15 for ARGB1555, `C8  ` for C8. The
-GE and rotation work as they do when owning the display; the card is still
-opened, without mastering, so textures can live where the engine reaches.
-`smol2d_init_surfaces()` is the same thing from code. Single buffered for
-now, so a frame may tear.
+The fourcc must be one the session can be presented into: RG16 for RGB565 or
+C8, AR24 or XR24 for ARGB8888, AR12 for ARGB4444, AR15 for ARGB1555, `C8  `
+for C8. A ring needs a build with smolbus (`SMOL2D_HAVE_SMOLBUS`) and the two
+topics; without them only the first buffer is used.
+`smol2d_init_surfaces()` does the same from code, and `smol2d_park()` puts the
+panel back on the first buffer for a program that does not know about rings.
 
-## Watching a frame get built
+## The SDL frame inspector
 
-The SDL backend can open a second window showing how a frame is drawn: the
-screen as it stands on the left, and on the right what the frame changed, in
-the colours it put down, marked up with what it cost.
-
-    SMOL2D_SHOW=1           keep up with the app, a look at each finished frame
-    SMOL2D_SHOW=step        stop after every drawing call
-    SMOL2D_SHOW=step:16     stop every 16 drawing calls
-    SMOL2D_SHOW_DELAY=<ms>  how long to hold each stop, 60 by default
-
-    yellow  what each op went over
-    cyan    the same, for an op that went through a mask
-    red     the damage, as the drm backend would work it out and report it
-
-The three are rarely the same size, which is the point of showing them: a fill
-through a mask goes over the whole clip, changes a handful of pixels, and gets
-reported as damage covering everything.
-
-In the inspector's window, space pauses, the right arrow takes one step, and
-d and o turn the damage and op boxes off and on.
-
-Stepping through a frame takes far longer than the frame is meant to last, so
-while show is on the app is given one frame period per frame it presents rather
-than the time of day, and draws what it would have drawn running at speed.
-
-## Composing in software
-
-A display with layers composes an ARGB layer over the one below it; one
-without (a VNC server, a window) needs the pass done on the CPU.
-`smol2d_px_over()`, `smol2d_px_fill_over()` and `smol2d_a8_over()` are that
-pass: Porter and Duff's over, onto an opaque 0x00RRGGBB frame or onto
-another layer. `make test` checks them.
-
-## The VNC backend (libsmol2dvnc)
-
-smol2d on a VNC socket, through smolrfb - the header-only RFB server
-(`gitolite3@gitolite:smolrfb.git`), a submodule here as it is in fpgaslop:
-`git submodule update --init smolrfb`. Every frame present() puts up goes to every viewer,
-the rows that changed and no more; the drawing is the header's software
-paths over plain memory, in any colourspace. The environment stands in for
-a mode:
-
-    SMOL2D_VNC=<port>          listen there (5900)
-    SMOL2D_VNC_BIND=<addr>     on that address (127.0.0.1 by default)
-    SMOL2D_VNC_SIZE=<w>x<h>    the first size (640x480)
-    SMOL2D_VNC_NAME=<name>     the viewers' title
-
-`smol2d_resize()` changes the size for every viewer that can follow
-(DesktopSize) and says no while one that cannot is connected. Sound goes as
-QEMU's audio extension, which gtk-vnc viewers play, through smolrfb_audio's
-jitter buffer and resampler.
+`SMOL2D_SHOW` opens a second window: the screen on the left, and on the right
+what the frame changed, with each op's area (yellow, cyan if masked) and the
+damage the DRM backend would report (red). `SMOL2D_SHOW=step` stops after
+every drawing call, `step:N` every N. In that window, space pauses, the right
+arrow steps, d and o toggle the damage and op boxes. While it is on, the
+program's clock advances one frame period per presented frame.
 
 ## Events, sound, size and the pointer
 
-For a program that passes input on rather than playing with a few keys (an
-emulator, a menu over one), every backend has:
+`smol2d_getevent()` (every key as an X keysym and a Linux key code, and the
+pointer), `smol2d_poll()`, `smol2d_resize()`, `smol2d_pointer()` and
+`smol2d_audio_*()` are for programs that pass input on, such as an emulator.
+`smol2d_getkey()` is the simple version: the few keys a game names.
 
-    smol2d_getevent()     every key, as an X keysym and a Linux key code
-                          (smol2d_keys.h fills in whichever the input lacks),
-                          and the pointer: a place, or motion when grabbed
-    smol2d_poll()         keep the display going and wait for input
-    smol2d_resize()       ask for a display of another size
-    smol2d_pointer()      grab the pointer for relative motion, hide the cursor
-    smol2d_audio_*()      S16 stereo made on somebody else's clock
+| backend | events           | resize            | pointer      | sound                |
+| ------- | ---------------- | ----------------- | ------------ | -------------------- |
+| drm     | keys (smolinput) | no                | no           | no                   |
+| sdl     | keys, pointer    | yes, the window   | grab, cursor | SDL audio stream     |
+| vnc     | keys, pointer    | yes (DesktopSize) | grab, cursor | QEMU audio extension |
+| nvda    | keys (smolinput) | no                | no           | no                   |
 
-| Backend | Events           | Resize           | Pointer      | Sound                      |
-| ------- | ---------------- | ---------------- | ------------ | -------------------------- |
-| vnc     | keys, pointer    | yes              | grab, cursor | QEMU audio, clock-crossing |
-| sdl     | keys, pointer    | yes (the window) | grab, cursor | SDL audio stream           |
-| drm     | keys (smolinput) | no (the mode)    | no           | no (smolalsa later)        |
-| nvda    | keys (smolinput) | no               | no           | no                         |
-
-A program written against these runs on whichever backend it is linked
-with: the fpgaslop machines' views (fpgaslop-gui) use the VNC one on the
-card host, and the very same loop linked with the SDL one is a window on a
-desktop.
-
-## The machine overlay
-
-The frame, status bar and menu that used to be `overlay/` here (smolov, drawn
-with LVGL) are in fpgaslop-gui now (`gitolite3@gitolite:fpgaslop-gui.git`),
-with the rest of the fpgaslop machines' display glue; its history came with
-it. What it needs from smol2d is what any program gets: the software
-composing helpers, the events, and a backend (libsmol2dvnc on a card host).
+Compositing an ARGB layer on the CPU, for a display without layers:
+`smol2d_px_over()`, `smol2d_px_fill_over()` and `smol2d_a8_over()`.

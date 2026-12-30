@@ -11,25 +11,10 @@
 
 #ifdef SMOL2D_HAVE_VEU
 /*
- * Everything the engine needs before it can be used: itself, somewhere to put
- * the palette-expanded frame where it can read it, and where each scan-out
- * buffer is in memory, which only the kernel knows.  Any of those missing and
- * this is a software stretch instead, which still works.
- *
- * Measured on an SH7724 at 500 MHz, 400x240 into 800x480:
- *
- *	VEU				22.8 ms
- *	CPU, palette and stretch fused	 5.3 ms
- *	the writes alone, no reads	 2.8 ms
- *
- * So the engine is four times slower than the processor at its own speciality
- * - it moves about 42 MB/s where the CPU writes 278 - and no filter mode,
- * ratio or transform setting changes that.  Running the two together on
- * different halves of the frame is no better either: the best split is some
- * 90 rows of 480, worth a millisecond of a 23 ms frame on paper and nothing
- * at all once both engines are contending for the same SDRAM.  That is why
- * this is off unless SMOL2D_VEU is set: it is here because it leaves the
- * processor free, not because it is quick.
+ * The VEU needs a staging buffer it can read for the palette-expanded frame
+ * and the physical address of each scan-out buffer; without any of them the
+ * stretch is done in software. Off unless SMOL2D_VEU is set: the VEU is about
+ * four times slower than the CPU at this, so it only helps to free the CPU.
  */
 static void veu_setup(struct drm_backend *be)
 {
@@ -95,11 +80,9 @@ static void turn16(uint8_t *pixels, unsigned int stride, unsigned int w,
 }
 
 /*
- * A frame smaller than the display, stretched on the way out: nearest
- * neighbour, the palette applied in the same pass, into the scan-out buffer
- * the panel is not reading. The whole frame every time: a stretched rectangle
- * does not land on whole pixels, and the pass is the one a software renderer
- * asked for to make everything else cheap.
+ * Stretch the frame into the scan-out buffer, nearest neighbour, applying the
+ * palette in the same pass. Always the whole frame: a stretched rectangle
+ * does not land on whole pixels.
  */
 int smol2ddrm_present_scaled(struct drm_backend *be, struct drm_tex *out,
 			     const struct drm_tex *frame)
@@ -109,11 +92,9 @@ int smol2ddrm_present_scaled(struct drm_backend *be, struct drm_tex *out,
 
 #ifdef SMOL2D_HAVE_VEU
 	/*
-	 * The engine stretches the whole frame: expand the palette into the
-	 * staging buffer it can read, point it at the scan-out page the panel
-	 * is not showing, and wait.  The CPU does nothing in between on
-	 * purpose - see the note above veu_setup() for why sharing the work
-	 * does not pay.
+	 * Expand the palette into the staging buffer and have the VEU stretch
+	 * it into the scan-out buffer. Splitting the frame between VEU and CPU
+	 * does not pay, as both contend for the same memory.
 	 */
 	if (be->veu && be->cs == SMOL2D_CS_C8 && !be->rot180) {
 		smol2d_c8_copy_lut16(be->stage, sw * 2, frame->pixels, sw, sh,
@@ -124,7 +105,7 @@ int smol2ddrm_present_scaled(struct drm_backend *be, struct drm_tex *out,
 			       out->stride, dh) && !veu_wait(be->veu))
 			return 0;
 
-		/* it has stopped answering: finish this frame on the CPU */
+		/* the VEU failed: drop it and finish this frame on the CPU */
 		smol2ddrm_veu_teardown(be);
 	}
 #endif
@@ -168,10 +149,7 @@ int smol2d_setsource(void *backend_cntx, unsigned int w, unsigned int h)
 	if (!be || !w || !h)
 		return -1;
 
-	/* only ever smaller, and only the cases the stretch is written for:
-	 * an indexed session, where the palette is applied on the way, or any
-	 * 16bpp true colour one, where it is a plain nearest-neighbour blow
-	 * up.  Both need a 16bpp scan-out buffer to land in. */
+	/* only smaller, C8 or 16bpp sessions, onto a 16bpp scan-out buffer */
 	if (w > be->mode.hdisplay || h > be->mode.vdisplay)
 		return -1;
 	if (be->scanoutbpp != 16)

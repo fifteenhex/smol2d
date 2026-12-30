@@ -1,26 +1,20 @@
 #include "drm_backend.h"
 
 /*
- * The GE. Everything here compiles away without libge, and with it every
- * entry point still asks smol2ddrm_ge_usable() first, so a session without the engine
- * - no device, an indexed colourspace, a surface it cannot reach, an op it
- * cannot do - is the software paths in smol2ddrm.c and nothing else.
+ * The SigmaStar GE. Built only with libge; callers check
+ * smol2ddrm_ge_reaches() or smol2ddrm_ge_usable() first and otherwise take
+ * the software paths in smol2ddrm.c.
  */
 
 /*
- * Fewer pixels than this and the trip to the engine costs more than the paint:
- * a job is an ioctl that programs the engine and waits for it to finish, and
- * the CPU fills a one pixel wide column or a glyph sized sprite in less time
- * than that takes. SMOL2D_GE_MIN_PIXELS in the environment overrides it, so
- * the line can be found on a real device without a rebuild.
+ * Below this many pixels a fill is faster on the CPU than as a job (an ioctl
+ * that waits for the engine). SMOL2D_GE_MIN_PIXELS overrides it.
  */
 #define GE_MIN_PIXELS		4096
 
 /*
- * Jobs that fail in a row before the engine is given up on for the session.
- * One failure is replayed on the CPU and reported; an engine that fails every
- * job - wedged, or a driver that turns out not to like something about these
- * surfaces - would otherwise cost a timeout a job for ever.
+ * Consecutive failed jobs before the engine is dropped for the session. A
+ * failed job is redrawn on the CPU.
  */
 #define GE_MAX_FAILURES		8
 
@@ -132,9 +126,8 @@ const char *smol2ddrm_ge_open(struct drm_backend *be)
 		return "no GE device";
 
 	/*
-	 * Surfaces are registered once and referred to by handle after that;
-	 * the original ABI maps and unmaps both buffers on every job, which
-	 * is most of the cost of a small one.
+	 * Surfaces are registered once and referred to by handle; without
+	 * registration every job maps and unmaps both buffers.
 	 */
 	if (!libge_has_buffer_registration(&be->ge)) {
 		libge_close(&be->ge);
@@ -158,9 +151,8 @@ const char *smol2ddrm_ge_open(struct drm_backend *be)
 }
 
 /*
- * Whether a fill of w x h is worth the engine. A blit is not asked: its source
- * is a dumb buffer, which the CPU would read a slow pixel at a time, so a blit
- * the engine can reach always goes to it.
+ * Whether a fill of w x h is worth the engine. Blits use ge_reaches() only:
+ * their source is a dumb buffer, which is slow for the CPU to read.
  */
 bool smol2ddrm_ge_usable(const struct drm_backend *be, const struct drm_tex *src,
 			 const struct drm_tex *dst, unsigned int w, unsigned int h)
@@ -259,10 +251,8 @@ void smol2ddrm_ge_fill(struct drm_backend *be, struct ge_batch *batch,
 	struct mstar_ge_opdata *op = ge_batch_add(be, batch, NULL, dst);
 
 	/*
-	 * Corners are inclusive. The alpha is written into the destination as
-	 * the fill colour's own, where the format has room for it: the engine
-	 * is not blending a fill, it is putting the pixel down, which for an
-	 * overlay cleared to nothing is the whole point.
+	 * Corners are inclusive. The fill is not blended: the colour's alpha is
+	 * written into the destination where the format has room for it.
 	 */
 	libge_filljob_fillrect(op, x, y, x + w - 1, y + h - 1,
 			       255 - colour->transparency,
@@ -271,10 +261,8 @@ void smol2ddrm_ge_fill(struct drm_backend *be, struct ge_batch *batch,
 }
 
 /*
- * A blit of w x h of src from sx, sy, already clipped to the destination. The
- * engine has flips of its own but no raster op and no mask, and what a flip
- * does to a sprite clipped at the edge is not something to find out on the
- * device, so those stay with the CPU.
+ * A blit of w x h of src from sx, sy, already clipped to the destination.
+ * The engine has no raster op or mask, and flips are left to the CPU too.
  */
 void smol2ddrm_ge_blit(struct drm_backend *be, struct ge_batch *batch,
 		       struct drm_tex *dst, const struct drm_tex *src,
@@ -283,11 +271,7 @@ void smol2ddrm_ge_blit(struct drm_backend *be, struct ge_batch *batch,
 {
 	struct mstar_ge_opdata *op = ge_batch_add(be, batch, src, dst);
 
-	/*
-	 * A copy, not a blend: RGB565 has no alpha to blend with and an
-	 * ARGB8888 texture is carried across as it is. The colour key is a
-	 * raw source pixel to the engine as it is to us.
-	 */
+	/* a copy, not a blend; the colour key is a raw source pixel */
 	if (src->key < 0)
 		libge_filljob_blit_copy(op, sx, sy, x, y, x + w - 1, y + h - 1,
 					MSTAR_GE_ROTATION_0);
@@ -297,11 +281,9 @@ void smol2ddrm_ge_blit(struct drm_backend *be, struct ge_batch *batch,
 }
 
 /*
- * The frame onto a scan-out buffer, turned round if it is to be. The blit is
- * the same every time for a given scan-out buffer, so where the driver can
- * take a job once and fire it afterwards it is compiled on the first frame
- * and fired from then on; otherwise it is queued each frame, which still
- * beats the CPU reading the frame backwards a pixel at a time.
+ * The frame onto a scan-out buffer, rotated if set. Where the driver supports
+ * compiled jobs the blit is compiled once per scan-out buffer and fired after
+ * that; otherwise it is queued each frame.
  */
 int smol2ddrm_ge_present(struct drm_backend *be, struct drm_tex *dst,
 			 unsigned int which)
@@ -329,7 +311,7 @@ int smol2ddrm_ge_present(struct drm_backend *be, struct drm_tex *dst,
 		if (!ret)
 			return 0;
 
-		/* whatever it was, the plain job is the next thing to try */
+		/* fall back to the queued job */
 		libge_free_job(&be->ge, be->presentjob[which]);
 		be->presentjob[which] = 0;
 	}

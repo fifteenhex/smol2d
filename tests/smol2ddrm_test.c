@@ -1,11 +1,9 @@
 /*
  * Self-test for the DRM backend drawing into a surface it does not own: a
- * memfd stands in for the owner's dma-buf, since it maps the same way and
- * needs no card, and what present() leaves in it is compared against the
- * same drawing done by hand with the header's helpers. The card is left to
- * open or not; on a host where it does not, this is the software path, which
- * is the path that runs without the engine on the device too. Exits 0 when
- * everything is as it should be.
+ * memfd stands in for the owner's dma-buf (it maps the same way and needs no
+ * card), and what present() leaves in it is compared against the same drawing
+ * done by hand with the header's helpers. Without a card this tests the
+ * software path. Exits 0 when everything is as it should be.
  */
 #define _GNU_SOURCE
 
@@ -538,12 +536,7 @@ int main(void)
 		  SMOL2D_CS_ARGB1555, DRM_FORMAT_ARGB1555, 2, 1, 1 },
 		{ "the colourspace's own format when none is given",
 		  SMOL2D_CS_RGB565, 0, 2, 0, 0 },
-		/*
-		 * Into a layer with an alpha channel, which is what miyoodaemon
-		 * hands out when something below it has to show through. Neither
-		 * an indexed program nor one drawing 16 bit pixels is thereby
-		 * stopped from using it: present() converts.
-		 */
+		/* into a layer with an alpha channel: present() converts */
 		{ "C8 into AR24", SMOL2D_CS_C8, DRM_FORMAT_ARGB8888, 4, 0, 0 },
 		{ "C8 into AR24, turned", SMOL2D_CS_C8, DRM_FORMAT_ARGB8888, 4, 1, 0 },
 		{ "RGB565 into AR24", SMOL2D_CS_RGB565, DRM_FORMAT_ARGB8888, 4, 0, 0 },

@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: GPL-3.0-or-later */
 #ifndef __SMOL2D_H
 #define __SMOL2D_H
 
@@ -15,11 +16,7 @@ struct smol2d_rect {
 	unsigned int w, h;
 };
 
-/*
- * Positions are signed: sprites come in from the left and the top, and a
- * source rectangle picks a frame out of a sheet rather than needing a texture
- * per frame. A zero sized source rectangle means the whole texture.
- */
+/* from picks a frame out of a sheet; a zero sized one is the whole texture */
 struct smol2d_sprite {
 	struct smol2d_tex *tex;
 	struct smol2d_rect from;
@@ -36,13 +33,9 @@ struct smol2d_colour_indexed {
 };
 
 /*
- * A colour to fill with. transparency is how much of the colour is not there:
- * 0, which is what a colour left as { .chunky = { ... } } has, is opaque, and
- * SMOL2D_TRANSPARENT is nothing at all - the clear a layer that is composed
- * over something else wants most. It is spelt as transparency rather than
- * alpha so that opaque is the zero every existing colour already has. Only
- * the colourspaces with alpha in them keep it; the others are opaque whatever
- * it says. smol2d_colour_argb() makes one from the usual alpha.
+ * transparency is 255 - alpha, so that a colour that does not set it is
+ * opaque. Only colourspaces with alpha keep it. smol2d_colour_argb() makes
+ * one from an alpha.
  */
 struct smol2d_colour {
 	union {
@@ -83,12 +76,7 @@ struct smol2d_drawlist {
 	unsigned int nsprites;
 };
 
-/*
- * How a source pixel is combined with the one already there. Only the useful
- * few rather than all the minterms an Amiga blitter can do; XOR is worth
- * having on its own, since it is how a cursor or a rubber band is drawn and
- * undrawn without keeping a copy of the background.
- */
+/* How a source pixel is combined with the one already there */
 enum smol2d_rop {
 	SMOL2D_ROP_COPY,
 	SMOL2D_ROP_AND,
@@ -100,21 +88,12 @@ enum smol2d_rop {
 #define SMOL2D_FLIP_Y	(1u << 1)
 
 /*
- * What a pixel is. Everything in a session is one of these: the backbuffer,
- * every texture, the pixels handed to smol2d_tex_load() and the key given to
- * smol2d_tex_setkey(). A colour is given as a struct smol2d_colour and the
- * backend turns it into a pixel: indexed.index for C8, chunky.r/g/b for the
- * true colour spaces, with transparency where the space has alpha to put it
- * in and opaque where it has not.
+ * What a pixel is. A session uses one throughout: the backbuffer, every
+ * texture, the pixels given to smol2d_tex_load() and the key given to
+ * smol2d_tex_setkey().
  *
- * Alpha is carried, never blended. A blit copies the source's alpha into the
- * destination as it is, over whatever was there; nothing in smol2d composes
- * one thing over another. What alpha is for is the display, which composes
- * the layer it scans out over the layers below it - an overlay of a menu
- * over a game is a layer in an alpha colourspace, cleared to nothing where
- * the game shows through. So a blit of a half transparent sprite onto an
- * opaque backbuffer leaves a half transparent hole, and that is the right
- * thing for a layer: it is the hole that the display sees through.
+ * Alpha is carried, never blended: a blit copies the source's alpha into the
+ * destination. It is for a display that composes this layer over others.
  */
 enum smol2d_colourspace {
 	/* 8bit indexed colour, one byte a pixel */
@@ -128,28 +107,16 @@ enum smol2d_colourspace {
 	/* 16bpp, a native endian uint16_t of alpha in bit 15 then 5:5:5 */
 	SMOL2D_CS_ARGB1555,
 	/*
-	 * The same 8bit indexed colour, on hardware that cannot scan it out.
-	 * C8 is a rare thing for a modern display controller to do -- a
-	 * virtio-gpu, for one, will only make you a 32bpp buffer -- so the
-	 * indexed surface is kept where it always was and expanded through the
-	 * palette on the way to the screen instead.
-	 *
-	 * A program sees no difference from SMOL2D_CS_C8. It costs
-	 * a palette lookup and a four byte write per pixel per frame, and it
-	 * costs a real palette: changing one re-expands the screen rather than
-	 * being a CLUT write the scanout picks up for free.
+	 * C8, never scanned out as C8: expanded through the palette on the way
+	 * to a 16 or 32 bit buffer, so a palette change redraws the screen.
 	 */
 	SMOL2D_CS_C8_EMULATED,
 	/*
-	 * Emulated C8 where the other end of the display does the expanding.
-	 * Only for a host that is known to understand it (smol68kctl's
-	 * virtio-gpu does): the buffer handed to the kernel is not pixels but
-	 * the changed rectangle, still 8 bits a pixel, behind a header and the
-	 * palette -- see SMOL2D_C8P_MAGIC. Anything else shows it as noise.
-	 *
-	 * The host also scales. On a mode of at least 640x400 the backbuffer
-	 * is half the mode each way and the host doubles it, so the guest
-	 * moves a quarter of the pixels at a quarter of the size each.
+	 * C8 that the host at the other end of the display expands: the buffer
+	 * holds the changed rectangle as indices behind a header and the
+	 * palette (SMOL2D_C8P_MAGIC). On a mode of 640x400 or more the
+	 * backbuffer is half the mode each way and the host doubles it. Only
+	 * for a host that understands it (smol68kctl's virtio-gpu).
 	 */
 	SMOL2D_CS_C8_PACKED,
 };
@@ -204,30 +171,15 @@ static inline int smol2d_cs_hasalpha(enum smol2d_colourspace cs)
 }
 
 /*
- * Bring up the backend, owning the display: become DRM master, set the mode,
- * scan out our own buffers.
- *
- * Unless the environment says the display is somebody else's. A process that
- * owns the display (a daemon composing a UI layer and a video layer, say) can
- * hand an app one of its buffers instead, and then an unmodified app draws
- * into that:
- *
- *	SMOL2D_SURFACE_FD=<n>			an inherited dma-buf fd
- *	SMOL2D_SURFACE=<w>x<h>:<fourcc>:<stride>	640x480:RG16:1280
- *
- * With both set this is smol2d_init_surfaces() on that surface; the fourcc is
- * the four characters DRM spells it with (RG16, AR24, C8 with two spaces) and
- * the stride is in bytes.
+ * Bring up the backend. 0 on success. On DRM, SMOL2D_SURFACE_FD(S) and
+ * SMOL2D_SURFACE in the environment make this smol2d_init_surfaces() on the
+ * buffers they name (see README.md).
  */
 int smol2d_init(void **backend_cntx, enum smol2d_colourspace cs);
 
 /*
- * A surface somebody else created and is scanning out: a dma-buf fd, which
- * stays the caller's to close, and its geometry. fourcc is the DRM format of
- * the pixels in it, or 0 for the colourspace's own; it has to be one the
- * colourspace can be presented into, which is its own format, or RG16 for a
- * C8 session - the palette is applied on the way, as it is for a display
- * with no C8.
+ * A buffer another process scans out: a dma-buf fd, which stays the caller's,
+ * its size, stride in bytes, and DRM fourcc (0 for the colourspace's own).
  */
 struct smol2d_surface {
 	int fd;
@@ -237,22 +189,11 @@ struct smol2d_surface {
 };
 
 /*
- * Draw into surfaces somebody else owns rather than the display. Nothing of
- * the display's is touched - no mastering, no mode, no flip, no vblank - and
- * present() is just the pass that gets the frame into the surface; the owner
- * leaves it on its plane and the display scans it out as it changes.
- *
- * A surface handed over like this is mapped cached, and the display reads
- * DRAM, so a backend writing it with the CPU brackets the writes with
- * DMA_BUF_IOCTL_SYNC (START and END, WRITE) or the pixels sit in the cache
- * and the panel keeps the old frame - while the program reads its own
- * pixels back and sees them. A 2D engine writing it has no such problem,
- * which is how the mistake hides until the engine is not there.
- *
- * One surface for now, so the frame is single buffered and may tear. The
- * list is the shape for what comes next: two surfaces, drawn into in turn,
- * and a way to tell the owner which one is ready - a call set up after init,
- * so that this does not change.
+ * Draw into up to four buffers another process scans out, rather than owning
+ * the display: no DRM master, no modeset. present() writes the frame into the
+ * next buffer. With more than one, the owner is told which is finished over
+ * smolbus (SMOL2D_SURFACE_SHOW and _PANEL); without smolbus only the first is
+ * used and frames tear. DRM backend only.
  */
 int smol2d_init_surfaces(void **backend_cntx, enum smol2d_colourspace cs,
 			 const struct smol2d_surface *surfaces,
@@ -273,37 +214,35 @@ static inline int smol2d_init_surface(void **backend_cntx,
 	return smol2d_init_surfaces(backend_cntx, cs, &surface, 1);
 }
 
-/*
- * For indexed colour modes set the palette. A true colour backend has no use
- * for one and accepts it without doing anything.
- */
+/* The palette, for an indexed session; a true colour one ignores it */
 int smol2d_setpalette(void *backend_cntx, const struct smol2d_palette *palette);
 
+/*
+ * The rectangle and the mask smol2d_tex_clear() is limited to; NULL for none.
+ * Pipeline ops carry their own mask and are clipped to their destination.
+ */
 int smol2d_setclip(void *backend_cntx, const struct smol2d_rect *clip);
-
 int smol2d_setmask(void *backend_cntx, const struct smol2d_mask *mask);
 
+/*
+ * A 1bpp mask, all zero: bit 7 of bits[0] is (0, 0), rows are stride bytes.
+ * Where a bit is 0 a masked op leaves the destination alone.
+ */
 int smol2d_mask_create(void *backend_cntx, struct smol2d_mask **mask,
 		       unsigned int width, unsigned int height);
 void smol2d_mask_destroy(void *backend_cntx, struct smol2d_mask *mask);
 
-/* Get a texture for the screen you should be building */
+/* The texture the frame is drawn into */
 struct smol2d_tex *smol2d_getbackbuffer(void *backend_cntx);
 
 /*
- * Ask for a backbuffer smaller than the display, which present() then scales
- * up to fill it.  A software renderer gets its frame rate back by drawing a
- * quarter of the pixels; where the machine has an engine that can scale - a
- * VEU on SH-Mobile - the stretch costs the CPU nothing at all, and overlaps
- * with drawing the next frame.
- *
- * Returns 0 if the backend will do it, in which case smol2d_getbackbuffer()
- * from then on is w by h, and -1 if it will not, in which case nothing has
- * changed and the caller should carry on at the display's own size.
+ * A backbuffer of w x h, no bigger than the display, which present() stretches
+ * to fill it. 0 if done, and the backbuffer is w x h from then on; non-zero if
+ * not, and nothing has changed. The display's own size goes back to unscaled.
  */
 int smol2d_setsource(void *backend_cntx, unsigned int w, unsigned int h);
 
-
+/* A texture of width x height, contents undefined until loaded or cleared */
 int smol2d_tex_create(void *backend_cntx,
 		      struct smol2d_tex **tex,
 		      unsigned int width, unsigned int height);
@@ -317,64 +256,51 @@ void smol2d_tex_destroy(void *backend_cntx, struct smol2d_tex *tex);
 int smol2d_tex_load(void *backend_cntx, struct smol2d_tex *tex, const uint8_t *pixels);
 
 /*
- * Draw into a texture directly rather than loading it: its pixels, *stride
- * bytes a row, at the same place for as long as the texture lives. Then say
- * what changed with smol2d_tex_touch() -- on the backbuffer that is what goes
- * to the screen at the next present, as if a pipeline had drawn it.
- *
- * For a program that already builds a whole frame in memory of its own,
- * which then need not be copied in and blitted across every frame.
+ * A texture's pixels, for drawing into directly: *stride bytes a row, at the
+ * same address for the texture's life. Say what changed with
+ * smol2d_tex_touch(); on the backbuffer, that is what the next present()
+ * sends to the screen.
  */
 uint8_t *smol2d_tex_map(void *backend_cntx, struct smol2d_tex *tex,
 			unsigned int *stride);
 int smol2d_tex_touch(void *backend_cntx, struct smol2d_tex *tex,
 		     const struct smol2d_rect *rect);
 
+/* Fill a texture with a colour, within the clip and mask if set */
 int smol2d_tex_clear(void *backend_cntx, struct smol2d_tex *tex, const struct smol2d_colour *colour);
 
 /*
- * Pixels of a texture that a blit leaves out, or -1 for none. The key is a
- * raw pixel in the session's colourspace - an index, an RGB565 word, a 16 bit
- * ARGB word, or 0xAARRGGBB - compared exactly, and it has to fit in a
- * non-negative int, so an ARGB8888 key has alpha below 0x80. 0 is the usual
- * one there: it is what a transparent pixel in loaded data looks like. A key
- * is the only way a blit leaves pixels out; a transparent pixel without a key
- * is copied, transparency and all.
+ * The pixel value a blit from this texture skips, or -1 for none: a raw pixel
+ * in the session's colourspace, compared exactly. It must fit a non-negative
+ * int, so an ARGB8888 key has alpha below 0x80. Without a key, transparent
+ * pixels are copied like any other.
  */
 int smol2d_tex_setkey(void *backend_cntx, struct smol2d_tex *tex, int key);
 
+/* Blit every sprite in the list onto tex, in order, clipped to it */
 int smol2d_tex_renderto(void *backend_cntx, struct smol2d_tex *tex, struct smol2d_drawlist *drawlist);
 
 /*
- * Which way round the finished frame goes onto the screen. Handhelds often have
- * the panel fitted upside down (the Miyoo Mini does), and on such a device there
- * is nothing above us to put it right: the panel will not scan itself round and
- * the display hardware has no mirror, so the turn has to be a pass over the
- * frame. Doing it here means an app draws the right way up and knows nothing
- * about it.
- *
- * 0 and 180 degrees, nothing else: a quarter turn changes the shape of the
- * frame, which is a different thing to ask for than this.
+ * Turn the frame by 0 or 180 degrees on the way to the screen, for a panel
+ * fitted upside down. SMOL2D_ROTATE sets it from the environment. A window
+ * (sdl) accepts 180 and does nothing; vnc and nvda refuse it.
  */
 int smol2d_setrotation(void *backend_cntx, unsigned int degrees);
 
-/* Put the backbuffer onto the screen */
-
+/* Put the backbuffer on the screen, paced by smol2d_setframerate() */
 int smol2d_present(void *backend_cntx);
 
 /*
- * Put the panel back on the first buffer of a handed-over ring, for giving the
- * screen to a program that knows nothing about the ring and will draw into that
- * buffer alone. A no-op when this owns the display or was handed a single
- * buffer.
+ * Present into the first buffer of a handed-over ring and leave the panel
+ * there, before handing the screen to a program that only knows that buffer.
+ * A no-op otherwise.
  */
 int smol2d_park(void *backend_cntx);
 
 /*
- * Drawing described as data. The list is handed over once and made ready then;
- * per frame only the fields marked dynamic are written, through
- * smol2d_pipeline_params(), which hands back the pipeline's own copy of an op.
- * Whatever the backend can work out in advance it works out once.
+ * Drawing as data. smol2d_pipeline_create() copies the ops; between runs only
+ * the fields marked dynamic may change, written through the pointer
+ * smol2d_pipeline_params() returns. See docs/design.md.
  */
 enum smol2d_optype {
 	SMOL2D_OP_FILL,
@@ -410,15 +336,13 @@ struct smol2d_op *smol2d_pipeline_params(struct smol2d_pipeline *pipeline, unsig
 int smol2d_pipeline_run(void *backend_cntx, struct smol2d_pipeline *pipeline);
 void smol2d_pipeline_destroy(void *backend_cntx, struct smol2d_pipeline *pipeline);
 
+/* Milliseconds since init */
 uint64_t smol2d_getticks(void *backend_cntx);
 
+/* present() returns no more than fps times a second; 0 for no limit */
 int smol2d_setframerate(void *backend_cntx, unsigned int fps);
 
-/*
- * Keys, as far as a game is concerned. The backends know them by different
- * numbers -- one reads a linux input device, the other asks SDL -- so this is
- * the small set that both can name and that a demo actually uses.
- */
+/* The keys smol2d_getkey() names; smol2d_code_key() maps a Linux code */
 enum smol2d_key {
 	SMOL2D_KEY_OTHER = 0,
 	SMOL2D_KEY_SPACE,
@@ -428,15 +352,12 @@ enum smol2d_key {
 	SMOL2D_KEY_RIGHT,
 	SMOL2D_KEY_ENTER,
 	SMOL2D_KEY_ESC,
-	/* what an action game binds: fire, run, strafe, the map, and
-	   answering the are-you-sure question */
 	SMOL2D_KEY_CTRL,
 	SMOL2D_KEY_SHIFT,
 	SMOL2D_KEY_ALT,
 	SMOL2D_KEY_TAB,
 	SMOL2D_KEY_Y,
 	SMOL2D_KEY_N,
-	/* the weapons, sidestepping on the keyboard, the screen size */
 	SMOL2D_KEY_0,
 	SMOL2D_KEY_1,
 	SMOL2D_KEY_2,
@@ -454,24 +375,21 @@ enum smol2d_key {
 };
 
 /*
- * The next key that was pressed or let go: 1 if there was one, 0 if not.
- * Keys the list above has no name for come back as SMOL2D_KEY_OTHER rather
- * than being dropped, so waiting for "any key" still works.
+ * The next key pressed or released: 1 if there was one, 0 if not. Keys
+ * without a name come back as SMOL2D_KEY_OTHER.
  */
 int smol2d_getkey(void *backend_cntx, enum smol2d_key *key, int *down);
 
-/* 0 == non-blocking  */
+/*
+ * Wait up to timeout milliseconds for a key: 1 if one is waiting, 0 if not.
+ * 0 does not wait.
+ */
 int smol2d_waitkey(void *backend_cntx, unsigned int timeout);
 
 /*
- * Input as events: every key, with what it says and where it is, and the
- * pointer. smol2d_getkey() is the few keys a game names; this is for a
- * program that has to pass the keyboard on - an emulator, a terminal, a
- * menu over either. A backend gives what its input has: a VNC viewer sends
- * X keysyms, evdev and smolinput have Linux key codes, SDL has both, and
- * each is filled in from the other where a key has an obvious twin
- * (smol2d_keys.h). Events and getkey() share one queue, so a program uses
- * one or the other.
+ * Every key, as an X keysym and a Linux key code (each filled in from the
+ * other where smol2d_keys.h can), and the pointer. Events and
+ * smol2d_getkey() share one queue: use one or the other.
  */
 enum smol2d_evtype {
 	SMOL2D_EV_NONE,
@@ -545,24 +463,15 @@ int smol2d_audio_write(void *backend_cntx, const int16_t *lr, size_t frames);
 void smol2d_audio_gap(void *backend_cntx);
 int smol2d_audio_stats(void *backend_cntx, double *fill_ms);
 
-/* Pack up and go home */
+/* Put the display back and free everything */
 void smol2d_close(void *backend_cntx);
 
 /* Helpers */
 
 /*
- * Filling and copying runs of pixels.
- *
- * nolibc's memset is a byte at a time with an asm barrier in the loop to stop
- * the compiler making anything of it, and its memcpy and memmove are the same.
- * On a 68040 that is the slowest part of a frame by a long way: a screen's
- * worth measures about a megabyte a second, which is a couple of frames a
- * second before anything has been drawn.
- *
- * So under nolibc these go a long at a time, after squaring up the alignment,
- * which is four times fewer bus cycles on a 32 bit machine. With a real libc
- * they are memset and memcpy, which will be better than anything written here.
- * n is in bytes, so the any-depth copies use them too.
+ * Filling and copying runs of bytes. nolibc's memset and memcpy go a byte at
+ * a time, which on a 68040 is most of a frame, so under nolibc these go a
+ * 32 bit word at a time once aligned. With a libc they are memset and memcpy.
  */
 static inline void smol2d_c8_set(uint8_t *at, uint8_t value, unsigned int n)
 {
@@ -602,12 +511,7 @@ static inline void smol2d_c8_set(uint8_t *at, uint8_t value, unsigned int n)
 static inline void smol2d_c8_copyrun(uint8_t *to, const uint8_t *from, unsigned int n)
 {
 #ifdef NOLIBC
-	/*
-	 * Only worth widening when both ends can be, which is the usual case:
-	 * rows of a texture and rows of a scanout buffer are both aligned, and
-	 * their widths and pitches are multiples of four. Anything else goes a
-	 * byte at a time rather than reading and writing across the grain.
-	 */
+	/* words only when both ends can be aligned together */
 	if (((uintptr_t)to ^ (uintptr_t)from) & 3) {
 		while (n--)
 			*to++ = *from++;
@@ -671,15 +575,10 @@ static inline int smol2d_mask_bit(const struct smol2d_mask *mask,
 }
 
 /*
- * The general blit: a rectangle of a source texture onto a destination, with
- * an optional colour key, an optional mask in destination coordinates, either
- * flip, and a raster op. Everything else is this with the arms it does not
- * need turned off.
- *
- * Flipping mirrors within the source rectangle, so the clipping has to be
- * counted in source columns and rows rather than folded into a pointer: a
- * sprite half off the left edge with FLIP_X showing has to drop the pixels
- * from the far end of its image, not the near one.
+ * The general blit: a rectangle of a source onto a destination, with an
+ * optional colour key, mask (in destination coordinates), flip and raster op.
+ * Clipping is counted in source columns and rows, because a flipped sprite
+ * clipped at one edge loses the far end of its image.
  */
 static inline void smol2d_c8_blit_masked(uint8_t *dst, unsigned int dstw, unsigned int dsth,
 					 unsigned int dststride,
@@ -756,11 +655,7 @@ static inline void smol2d_c8_blit_masked(uint8_t *dst, unsigned int dstw, unsign
 	}
 }
 
-/*
- * The plain one: whole texture, no mask, no flip, straight copy. Written out
- * rather than being the general one with its arms off, so that a sprite with
- * no key is a memcpy a row.
- */
+/* Whole texture, no mask, no flip: a copy a row at a time */
 static inline void smol2d_c8_blit(uint8_t *dst, unsigned int dstw, unsigned int dsth,
 				  const uint8_t *src, unsigned int srcw, unsigned int srch,
 				  unsigned int x, unsigned int y, int key)
@@ -851,13 +746,8 @@ static inline void smol2d_c8_fill(uint8_t *dst, unsigned int dstw, unsigned int 
 }
 
 /*
- * Indexed pixels to 32bpp, for scanning out C8 on hardware that has no C8.
- * `clut` is 256 entries of whatever the destination wants a pixel to look
- * like -- 0x00RRGGBB for the XRGB8888 every dumb buffer can do -- so the
- * caller decides the format and this only does the lookup.
- *
- * `dstpitch` is in bytes, as a dumb buffer reports it; `srcstride` in pixels,
- * which for an 8bit surface is the same thing.
+ * C8 to 32bpp through clut, 256 pixels in whatever format the destination
+ * wants. dstpitch in bytes, srcstride in pixels.
  */
 static inline void smol2d_c8_expand(void *dst, unsigned int dstpitch,
 				    const uint8_t *src, unsigned int srcstride,
@@ -897,13 +787,7 @@ static inline void smol2d_c8_copy(void *dst, unsigned int dstpitch,
 				  src + (size_t)row * w, w);
 }
 
-/*
- * The same copy with the frame turned round: the last source row goes to the
- * first destination row, backwards. There is no memcpy to be had, so this is
- * worth a lot more cycles than the straight copy - about a pixel per iteration
- * against a row at a time - and it is why rotation is something a backend is
- * asked for rather than something it always does.
- */
+/* The same copy turned by 180 degrees */
 static inline void smol2d_c8_copy_rot180(void *dst, unsigned int dstpitch,
 					 const uint8_t *src, unsigned int w,
 					 unsigned int h)
@@ -919,13 +803,7 @@ static inline void smol2d_c8_copy_rot180(void *dst, unsigned int dstpitch,
 	}
 }
 
-/*
- * C8 out to a 16bpp scan-out buffer through a lookup table, because not every
- * display can scan indexed colour out itself - the SigmaStar GOP, for one, has
- * no C8 format at all, so the palette has to be applied here instead of by a
- * CRTC CLUT. Optionally turns the frame round on the way, so a device that needs
- * both pays for one pass and not two.
- */
+/* C8 to 16bpp through a lookup table, optionally turned by 180 degrees */
 static inline void smol2d_c8_copy_lut16(void *dst, unsigned int dstpitch,
 					const uint8_t *src, unsigned int w,
 					unsigned int h, const uint16_t *lut,
@@ -950,13 +828,7 @@ static inline void smol2d_c8_copy_lut16(void *dst, unsigned int dstpitch,
 	}
 }
 
-/*
- * The same, scaled: a frame smaller than the display, stretched to fill it,
- * nearest neighbour.  A software renderer drawing a quarter of the pixels and
- * showing them full screen is the case this is for, and on a machine with an
- * engine - a GE, a VEU - the backend hands this to the hardware instead and
- * the CPU only does the palette.
- */
+/* The same, stretched to dw x dh, nearest neighbour */
 static inline void smol2d_c8_scale_lut16(void *dst, unsigned int dstpitch,
 					 unsigned int dw, unsigned int dh,
 					 const uint8_t *src, unsigned int sw,
@@ -984,18 +856,7 @@ static inline void smol2d_c8_scale_lut16(void *dst, unsigned int dstpitch,
 	}
 }
 
-/*
- * The true colour sibling of the above: a 16bpp frame stretched to fill a
- * 16bpp scan-out buffer, nearest neighbour, no palette in the way.
- *
- * Same bargain as the C8 one - draw a quarter of the pixels and show them
- * full screen - and it matters more here, not less.  An indexed frame is one
- * byte a pixel and the stretch is most of the cost; a true colour one is two,
- * and anything composed on the CPU at the display's own size pays for every
- * pixel twice over, once to build the frame and once to present it.  A demo
- * compositing 1920x1080 by hand on a 2 GHz G5 spends more time moving pixels
- * than drawing them.
- */
+/* A 16bpp frame stretched to dw x dh, nearest neighbour */
 static inline void smol2d_px_scale16(void *dst, unsigned int dstpitch,
 				     unsigned int dw, unsigned int dh,
 				     const void *src, unsigned int srcpitch,
@@ -1038,12 +899,7 @@ static inline void smol2d_px_scale16(void *dst, unsigned int dstpitch,
 	}
 }
 
-/*
- * The same out to a 32bpp scan-out buffer. A surface with an alpha channel is
- * the usual reason to be here: miyoodaemon hands out an ARGB8888 layer when
- * something underneath it has to show through, and a program drawing indexed
- * colour - a 1996 software renderer, say - still has to land in it.
- */
+/* C8 to 32bpp through a lookup table, optionally turned by 180 degrees */
 static inline void smol2d_c8_copy_lut32(void *dst, unsigned int dstpitch,
 					const uint8_t *src, unsigned int w,
 					unsigned int h, const uint32_t *lut,
@@ -1068,12 +924,7 @@ static inline void smol2d_c8_copy_lut32(void *dst, unsigned int dstpitch,
 	}
 }
 
-/*
- * A rectangle of the frame through the same lookup tables, for a present that
- * moves only what changed: the source has a stride of its own here, which the
- * whole-frame copies above have no need of. No turning round - a turned frame
- * is copied whole.
- */
+/* A rectangle of the frame through the lookup tables; the source has a stride */
 static inline void smol2d_c8_expand16(void *dst, unsigned int dstpitch,
 				      const uint8_t *src, unsigned int srcstride,
 				      unsigned int w, unsigned int h,
@@ -1107,21 +958,9 @@ static inline void smol2d_c8_expand32(void *dst, unsigned int dstpitch,
 }
 
 /*
- * RGB565 out to a 32bpp scan-out buffer, opaque. The same situation as the
- * indexed copy above and for the same reason: the layer a program is handed has
- * an alpha channel when something underneath it has to show through, and a
- * program whose renderer produces 16 bit pixels - an emulator of a machine whose
- * video chip did - still has to land in it.
- *
- * The expansion replicates the top bits into the bottom ones rather than shifting
- * and leaving zeros, so that white comes out white: 0x1f becomes 0xff and not
- * 0xf8, and a ramp stays a ramp.
- *
- * Each row is copied into a buffer on the stack before being converted, which
- * looks like pointless work and is worth about thirty milliseconds a frame on the
- * SigmaStar: the source is a dumb buffer so that the engine can reach it, which
- * means it is uncached, and reading it two bytes at a time is one bus transaction
- * per pixel. memcpy reads it in bursts; the arithmetic then happens in cache.
+ * RGB565 to opaque ARGB8888. The top bits are replicated into the bottom ones,
+ * so 0x1f becomes 0xff. Each row is read into a buffer first with memcpy: the
+ * source may be uncached, where reading it a pixel at a time is far slower.
  */
 #ifndef SMOL2D_ROW_MAX
 #define SMOL2D_ROW_MAX	2048
@@ -1184,10 +1023,7 @@ static inline uint32_t smol2d_argb8888(uint8_t a, uint8_t r, uint8_t g, uint8_t 
 	return ((uint32_t)a << 24) | ((uint32_t)r << 16) | ((uint32_t)g << 8) | b;
 }
 
-/*
- * The 16 bit ARGB words: the top bits of each channel, cut rather than
- * rounded, which is what the lookup from a loaded 8 bit image would do too.
- */
+/* The 16 bit ARGB formats: the top bits of each channel, truncated */
 static inline uint16_t smol2d_argb4444(uint8_t a, uint8_t r, uint8_t g, uint8_t b)
 {
 	return (uint16_t)(((a & 0xf0) << 8) | ((r & 0xf0) << 4) | (g & 0xf0) |
@@ -1229,14 +1065,9 @@ static inline uint32_t smol2d_colour_pixel(enum smol2d_colourspace cs,
 }
 
 /*
- * The same helpers again for any depth. bpp is bytes a pixel, 1, 2 or 4, a
- * pixel is passed around as a uint32_t whatever its depth, and every stride
- * is in bytes - a buffer the display or a 2D engine gave out has rows padded
- * to whatever it likes, so the row length is never assumed to be the width.
- * A stride is a whole number of pixels, though, and a buffer starts on a
- * pixel boundary: the pixels are read and written as the words they are.
- * The C8 helpers above are the one byte case written out straight, and they
- * stay as they are for the backends that only do C8.
+ * The same helpers for any depth. bpp is bytes a pixel (1, 2 or 4), a pixel
+ * is passed as a uint32_t, and every stride is in bytes. Buffers start on a
+ * pixel boundary and strides are whole pixels.
  */
 static inline void smol2d_px_fillrow(uint8_t *to, unsigned int n,
 				     unsigned int bpp, uint32_t pixel)
@@ -1394,12 +1225,7 @@ static inline void smol2d_px_blit(uint8_t *dst, unsigned int dstw, unsigned int 
 	}
 }
 
-/*
- * The general blit again for any depth: smol2d_c8_blit_masked() with the
- * pixels read and written as the words they are. The same clipping in source
- * columns and rows, for the same reason - a flipped sprite half off the edge
- * loses the far end of its image.
- */
+/* smol2d_c8_blit_masked() for any depth */
 static inline void smol2d_px_blit_masked(uint8_t *dst, unsigned int dstw,
 					 unsigned int dsth, unsigned int dststride,
 					 const uint8_t *src, unsigned int srcstride,
@@ -1483,11 +1309,7 @@ static inline void smol2d_px_copy(void *dst, unsigned int dstpitch,
 				  src + (size_t)row * srcpitch, w * bpp);
 }
 
-/*
- * The copy turned round, as smol2d_c8_copy_rot180() but for any depth: a
- * pixel per iteration again, read backwards, which is the pass a 2D engine
- * is worth having for.
- */
+/* smol2d_c8_copy_rot180() for any depth */
 static inline void smol2d_px_copy_rot180(void *dst, unsigned int dstpitch,
 					 const uint8_t *src, unsigned int srcpitch,
 					 unsigned int w, unsigned int h,
@@ -1526,19 +1348,10 @@ static inline void smol2d_px_copy_rot180(void *dst, unsigned int dstpitch,
 }
 
 /*
- * Composing, for a display that is software.
- *
- * Everything above carries alpha and never blends, because a display with
- * layers composes them. Some displays have no layers: a VNC server sends one
- * picture, and a window on somebody's desktop is one texture. There the
- * composing is a pass on the CPU, and these are it - an ARGB8888 layer over
- * whatever is below, which is what a plane would have done.
- *
- * "Over" is Porter and Duff's: the layer's alpha says how much of it covers
- * the pixel, and what shows through is the rest of what was there. Below an
- * opaque destination (a game's frame, 0x00RRGGBB with the top byte ignored)
- * the result is opaque; below another layer the alphas combine, so a menu
- * can be built up in a layer of its own and composed once.
+ * Composing on the CPU, for a display without layers (a VNC server, a
+ * window): an ARGB8888 layer over what is below, Porter and Duff's over.
+ * Over an opaque destination (0x00RRGGBB, the top byte ignored) the result
+ * is opaque; over another layer the alphas combine.
  */
 static inline uint32_t smol2d_argb_over(uint32_t dst, uint32_t src)
 {

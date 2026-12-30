@@ -2,12 +2,10 @@
 /*
  * smol2dvnc - smol2d on a VNC socket.
  *
- * The display is smolrfb: every frame present() puts up goes to every
- * viewer connected, the rows that changed and no more, and the viewers'
- * keyboards and mice come back as smol2d events. The drawing is the
- * header's software paths over plain memory - there is no engine to hand
- * anything to - so this is also the backend to read to see what smol2d
- * asks of one.
+ * The display is smolrfb: each frame present() puts up goes to every
+ * connected viewer, changed rows only, and the viewers' keyboards and mice
+ * come back as smol2d events. Drawing is the header's software paths over
+ * plain memory.
  *
  * Where a display mode would be, the environment says:
  *
@@ -22,8 +20,8 @@
  * the program keeps the size it has.
  *
  * Sound is QEMU's audio extension, which gtk-vnc viewers play, through
- * smolrfb_audio's jitter buffer and resampler: the samples come from a
- * machine's clock and leave on ours.
+ * smolrfb_audio's jitter buffer and resampler, since the source's sample
+ * clock is not ours.
  *
  * A pointer in a viewer that grabbed it (gtk-vnc in relative mode, which
  * smol2d_pointer() asks for) arrives as motion round 0x7FFF; it is handed on

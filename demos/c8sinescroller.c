@@ -34,10 +34,10 @@ static const int8_t sinetable[SINESTEPS] = {
 };
 
 /*
- * How tall the wave stands at each step of the envelope, kept as amplitude
- * over SINEMAX in 8 bits of fraction. Working it out per column per frame
- * costs two divides, and a 68040 is slower over a divide than over most of
- * what a column otherwise needs, so it is worked out once at startup instead.
+ * How tall the wave stands at each step of the envelope, as amplitude over
+ * SINEMAX in 8 bits of fraction. Worked out once at startup: per column per
+ * frame it would cost two divides, which on a 68040 outweigh the rest of a
+ * column.
  */
 static uint16_t amptable[SINESTEPS];
 
