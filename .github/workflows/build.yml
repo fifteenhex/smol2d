@@ -7,12 +7,45 @@ on:
 jobs:
   build:
     runs-on: ubuntu-26.04
-
     steps:
       - uses: actions/checkout@v7
         with:
           submodules: recursive
-
       - run: sudo apt-get update && sudo apt-get install -y libsdl3-dev
+      - run: make WERROR=1
+      - run: make WERROR=1 test
 
-      - run: make
+  sanitizers:
+    runs-on: ubuntu-26.04
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          submodules: recursive
+      - run: make WERROR=1 test EXTRA_CFLAGS="-fsanitize=address,undefined -fno-sanitize-recover=all -g"
+
+  nolibc:
+    runs-on: ubuntu-26.04
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          submodules: recursive
+      - run: |
+          git clone --depth 1 --branch v7.4 --filter=blob:none --sparse \
+            https://github.com/torvalds/linux.git ../linux
+          git -C ../linux sparse-checkout set tools/include/nolibc
+      - run: make WERROR=1 NOLIBCDIR=$PWD/../linux/tools/include/nolibc
+
+  # big endian: the tests on m68k, under qemu
+  m68k:
+    runs-on: ubuntu-26.04
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          submodules: recursive
+      - run: |
+          sudo apt-get update
+          sudo apt-get install -y gcc-m68k-linux-gnu libc6-dev-m68k-cross \
+            linux-libc-dev-m68k-cross qemu-user
+      - run: |
+          make -C tests test WERROR=1 CROSS_COMPILER=m68k-linux-gnu- \
+            TEST_RUNNER="qemu-m68k -L /usr/m68k-linux-gnu"
