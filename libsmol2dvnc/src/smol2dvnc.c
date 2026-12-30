@@ -346,8 +346,13 @@ int smol2d_init(void **backend_cntx, enum smol2d_colourspace cs)
 	be->bpp = smol2d_cs_bpp(cs);
 	if ((e = getenv("SMOL2D_VNC")) && atoi(e) > 0)
 		port = atoi(e);
-	if ((e = getenv("SMOL2D_VNC_SIZE")))
-		sscanf(e, "%ux%u", &w, &h);
+	if ((e = getenv("SMOL2D_VNC_SIZE")) &&
+	    (sscanf(e, "%ux%u", &w, &h) != 2 || !w || !h ||
+	     w > SMOLRFB_MAX_DIM || h > SMOLRFB_MAX_DIM)) {
+		fprintf(stderr, "smol2d: SMOL2D_VNC_SIZE=%s is not a size up to %ux%u\n",
+			e, SMOLRFB_MAX_DIM, SMOLRFB_MAX_DIM);
+		goto err;
+	}
 	if (texinit(be, &be->bb, w, h) || fbsize(be, w, h))
 		goto err;
 	be->bb.builtin = 1;
@@ -400,22 +405,36 @@ void smol2d_close(void *backend_cntx)
 int smol2d_resize(void *backend_cntx, unsigned int w, unsigned int h)
 {
 	struct vnc_backend *be = backend_cntx;
+	size_t n = (size_t)w * h;
+	uint32_t *fb, *prev;
 	struct vnc_tex t;
 
 	if (!be || !w || !h || w > SMOLRFB_MAX_DIM || h > SMOLRFB_MAX_DIM)
 		return -1;
+	fb = be->fb;
+	prev = be->prev;
 	if (w == be->bb.tex.w && h == be->bb.tex.h)
 		return 0;
 	if (texinit(be, &t, w, h))
 		return -1;
-	if (fbsize(be, w, h)) {
-		free(t.px);
-		return -1;
+
+	/* the old framebuffer stays smolrfb's until it takes the new size */
+	if (n > be->fbcap) {
+		fb = calloc(n, 4);
+		prev = calloc(n, 4);
+		if (!fb || !prev)
+			goto err;
 	}
-	if (smolrfb_resize(&be->rfb, (int)w, (int)h, be->fb) != 0) {
-		free(t.px);
-		return -1;
+	if (smolrfb_resize(&be->rfb, (int)w, (int)h, fb) != 0)
+		goto err;
+	if (fb != be->fb) {
+		free(be->fb);
+		free(be->prev);
+		be->fb = fb;
+		be->prev = prev;
+		be->fbcap = n;
 	}
+
 	free(be->bb.px);
 	be->bb.px = t.px;
 	be->bb.stride = t.stride;
@@ -423,6 +442,14 @@ int smol2d_resize(void *backend_cntx, unsigned int w, unsigned int h)
 	be->bb.tex.h = h;
 	be->have_prev = 0;
 	return 0;
+
+err:
+	if (fb != be->fb) {
+		free(fb);
+		free(prev);
+	}
+	free(t.px);
+	return -1;
 }
 
 int smol2d_setsource(void *backend_cntx, unsigned int w, unsigned int h)
